@@ -229,18 +229,44 @@ function Grimmlink:init()
     self:maybeCheckForUpdatesOnStartup()
     self:maybePromptFirstRunSetup()
     self:processDeviceDebugCommandFile("init")
+    self:scheduleOpenDocumentSession("init")
     return true
 end
 
 function Grimmlink:onReaderReady()
     self:ensureMainMenuRegistered()
-    if not self.enabled or not self.ui or not self.ui.document or not self.ui.document.file then
+    if not self.enabled then
         return
     end
-    self:runAfterUiSettles(function()
-        self:startSession()
-        self:processDeviceDebugCommandFile("reader_ready")
-    end)
+    self:scheduleOpenDocumentSession("reader_ready")
+end
+
+function Grimmlink:scheduleOpenDocumentSession(reason)
+    if not self.enabled then
+        return
+    end
+    local attempts = 0
+    local function start_when_document_is_ready()
+        if not self.enabled then
+            return
+        end
+        if self.ui and self.ui.document and self.ui.document.file then
+            self:startSession()
+            if reason then
+                self:processDeviceDebugCommandFile(reason)
+            end
+            return
+        end
+        attempts = attempts + 1
+        if attempts < 6 and UIManager and type(UIManager.scheduleIn) == "function" then
+            UIManager:scheduleIn(0.5, start_when_document_is_ready)
+        end
+    end
+    if UIManager and type(UIManager.scheduleIn) == "function" then
+        UIManager:scheduleIn(0.5, start_when_document_is_ready)
+    else
+        start_when_document_is_ready()
+    end
 end
 
 function Grimmlink:onEndOfBook()
@@ -296,8 +322,15 @@ end
 function Grimmlink:onResume()
     self:ensureMainMenuRegistered()
     self._last_resume_at = nowUtc()
+    self:scheduleOpenDocumentSession("resume")
 
     local run_resume_network_tasks = function()
+        -- Some Android launches restore directly into the last document without
+        -- delivering the reader-ready callback to external widgets. Recreate the
+        -- document session here so the normal delayed open-progress pull runs.
+        if self.enabled and self.ui and self.ui.document and self.ui.document.file and not self.current_session then
+            self:startSession()
+        end
         self:refreshApiClient(true)
         if self:isOnline() and self.sync_on_network_connected == true then
             self:schedulePendingSync("resume pending sync", 0.75, {

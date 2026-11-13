@@ -817,7 +817,7 @@ function Grimmlink:pushProgressSnapshot(snapshot, reason, silent)
         return true
     end
 
-    local _, api_error_class = self:classifyApiOutcome(code, response)
+    local _api_error, api_error_class = self:classifyApiOutcome(code, response)
     self:logWarn("GrimmLink progress push failed:", response)
     if api_error_class == "permanent_not_found" or api_error_class == "permanent_invalid" then
         if not silent then
@@ -907,7 +907,7 @@ function Grimmlink:syncPendingProgress(silent, limit)
                             timestamp = payload.timestamp or nowUtc(),
                         }, "queued-progress-pushed")
                     else
-                        local _, api_error_class = self:classifyApiOutcome(code, response)
+                        local _api_error, api_error_class = self:classifyApiOutcome(code, response)
                         if api_error_class == "permanent_not_found" or api_error_class == "permanent_invalid" then
                             self.db:deletePendingProgress(item.id)
                         else
@@ -1031,121 +1031,187 @@ function Grimmlink:shouldPushProgress(current_snapshot, state, reason)
 end
 
 
-function Grimmlink:maybePullRemoteProgress(file_hash, file_path, book_id, book_file_id, silent)
-    if not self.db or not self.auto_pull_on_open or not file_hash or file_hash == "" or not book_id then
-        return
-    end
-    if not self:isTrackingEnabled(file_hash, file_path) then
-        return
-    end
-    if not self:isOnline() then
+function Grimmlink:finishProgressPull(context, state, response, code, manual, already_normalized)
+    local session = context.session
+    if not session or self.current_session ~= session then
         return
     end
 
-    if not self:isApiReady({ "getProgress" }) or not self:refreshApiClient() then
-        return
+    local success, remote, normalize_code
+    if already_normalized then
+        success, remote, normalize_code = true, response, code
+    else
+        success, remote, normalize_code = self.api:normalizeProgressResponse(context.file_hash, response, code)
     end
-    local state = self.db:getProgressState(file_hash)
-    local local_snapshot = self:getCurrentProgressSnapshot(file_hash, file_path, book_id, book_file_id)
-    local comparison_local = cloneTable(local_snapshot)
-    if state and state.local_timestamp then
-        comparison_local.timestamp = state.local_timestamp
-    end
-
-    local success, remote, code = self.api:getProgress(file_hash)
     if not success then
-        local _, api_error_class = self:classifyApiOutcome(code, remote)
-        if not silent and api_error_class ~= "permanent_not_found" then
+        local _api_error, api_error_class = self:classifyApiOutcome(normalize_code, remote)
+        if manual and api_error_class ~= "permanent_not_found" then
             self:showMessage(T(_("Remote progress fetch failed:\n%1"), safeToString(remote)), 4)
-        end
-        self:rememberLocalSnapshot(file_hash, local_snapshot, "open-local")
-        return
-    end
-
-    local remote_snapshot = self:normalizeRemoteProgress(remote)
-    if remote_snapshot then
-        remote_snapshot.bookHash = file_hash
-        remote_snapshot.bookId = remote_snapshot.bookId or book_id
-        remote_snapshot.bookFileId = remote_snapshot.bookFileId or book_file_id
-        remote_snapshot.fileFormat = remote_snapshot.fileFormat or self:getBookType(file_path)
-        remote_snapshot.bookType = remote_snapshot.bookType or remote_snapshot.fileFormat
-        remote_snapshot.document = remote_snapshot.document or file_hash
-        remote_snapshot.file_path = file_path
-        remote_snapshot.source = remote_snapshot.source or remote_snapshot.device or "KOReader"
-        self:applyFormatProgressPolicy(remote_snapshot)
-    end
-
-    self:rememberLocalSnapshot(file_hash, local_snapshot, "open-local")
-    self:rememberRemoteSnapshot(file_hash, remote_snapshot, "open-remote")
-
-    local decision = self:compareOpenProgress(comparison_local, remote_snapshot, state)
-    if decision == "remote_newer" or decision == "conflict" then
-        self:showProgressConflictDialog(file_hash, local_snapshot, remote_snapshot)
-    elseif decision == "local_newer" or decision == "same" then
-        return
-    end
-end
-
-function Grimmlink:manualPullProgress()
-    if not self.current_session then
-        self:showMessage(_("No book currently open"), 3)
-        return
-    end
-    if not self:isOnline() then
-        self:showMessage(_("Not connected to server"), 3)
-        return
-    end
-    if not self:isApiReady({ "getProgress" }) or not self:refreshApiClient() then
-        return
-    end
-
-    local file_hash    = self.current_session.file_hash
-    local file_path    = self.current_session.file_path
-    local book_id      = self.current_session.book_id
-    local book_file_id = self.current_session.book_file_id
-
-    if not self:isTrackingEnabled(file_hash, file_path) then
-        self:showTrackingDisabledMessage()
-        return
-    end
-
-    if not file_hash or not book_id then
-        self:showMessage(_("Book not registered on server"), 3)
-        return
-    end
-
-    self:showMessage(_("Fetching remote progress…"), 2)
-
-    local success, remote, code = self.api:getProgress(file_hash)
-    if not success then
-        local _, api_error_class = self:classifyApiOutcome(code, remote)
-        if api_error_class == "permanent_not_found" then
+        elseif manual and api_error_class == "permanent_not_found" then
             self:showMessage(_("No remote progress found for this book"), 3)
-        else
-            self:showMessage(T(_("Fetch failed:\n%1"), safeToString(remote)), 4)
         end
         return
     end
 
     local remote_snapshot = self:normalizeRemoteProgress(remote)
     if not remote_snapshot then
-        self:showMessage(_("No remote progress found for this book"), 3)
+        if manual then
+            self:showMessage(_("No remote progress found for this book"), 3)
+        end
         return
     end
 
-    remote_snapshot.bookHash    = file_hash
-    remote_snapshot.bookId      = remote_snapshot.bookId      or book_id
-    remote_snapshot.bookFileId  = remote_snapshot.bookFileId  or book_file_id
-    remote_snapshot.fileFormat  = remote_snapshot.fileFormat  or self:getBookType(file_path)
-    remote_snapshot.bookType    = remote_snapshot.bookType    or remote_snapshot.fileFormat
-    remote_snapshot.document    = remote_snapshot.document    or file_hash
-    remote_snapshot.file_path   = file_path
-    remote_snapshot.source      = remote_snapshot.source or remote_snapshot.device or "KOReader"
+    remote_snapshot.bookHash = context.file_hash
+    remote_snapshot.bookId = remote_snapshot.bookId or context.book_id
+    remote_snapshot.bookFileId = remote_snapshot.bookFileId or context.book_file_id
+    remote_snapshot.fileFormat = remote_snapshot.fileFormat or self:getBookType(context.file_path)
+    remote_snapshot.bookType = remote_snapshot.bookType or remote_snapshot.fileFormat
+    remote_snapshot.document = remote_snapshot.document or context.file_hash
+    remote_snapshot.file_path = context.file_path
+    remote_snapshot.source = remote_snapshot.source or remote_snapshot.device or "KOReader"
     self:applyFormatProgressPolicy(remote_snapshot)
 
-    local local_snapshot = self:getCurrentProgressSnapshot(file_hash, file_path, book_id, book_file_id)
+    local local_snapshot = self:getCurrentProgressSnapshot(
+        context.file_hash,
+        context.file_path,
+        context.book_id,
+        context.book_file_id
+    )
+    local comparison_local = cloneTable(local_snapshot)
+    if state and state.local_timestamp then
+        comparison_local.timestamp = state.local_timestamp
+    end
+    self:rememberLocalSnapshot(context.file_hash, local_snapshot, manual and "manual-pull" or "open-local")
+    self:rememberRemoteSnapshot(context.file_hash, remote_snapshot, manual and "manual-pull" or "open-remote")
 
-    self:showProgressConflictDialog(file_hash, local_snapshot, remote_snapshot)
+    local decision = self:compareOpenProgress(comparison_local, remote_snapshot, state)
+    if decision == "remote_newer" or decision == "conflict" then
+        local function show_conflict_dialog()
+            if self.current_session == session then
+                self:showProgressConflictDialog(context.file_hash, local_snapshot, remote_snapshot)
+            end
+        end
+        if UIManager and type(UIManager.scheduleIn) == "function" then
+            UIManager:scheduleIn(1.0, show_conflict_dialog)
+        else
+            show_conflict_dialog()
+        end
+    end
+end
+
+function Grimmlink:startProgressPull(context, manual)
+    if not context or not context.session or self.current_session ~= context.session then
+        return false
+    end
+    -- Progress is keyed by the content hash. A cached/resolved book ID is useful
+    -- metadata, but must not block pulls when the hash is already known.
+    if not self.db or not context.file_hash or context.file_hash == "" then
+        if manual then
+            self:showMessage(_("Book not registered on server"), 3)
+        end
+        return false
+    end
+    if not self:isTrackingEnabled(context.file_hash, context.file_path) then
+        if manual then
+            self:showTrackingDisabledMessage()
+        end
+        return false
+    end
+    if not self:isOnline() then
+        if manual then
+            self:showMessage(_("Not connected to server"), 3)
+        end
+        return false
+    end
+    if not self:isApiReady({ "getProgress" }) then
+        if manual then
+            self:showMessage(_("Progress sync is unavailable"), 4)
+        end
+        return false
+    end
+    if not self:refreshApiClient() then
+        return false
+    end
+
+    local state = self.db:getProgressState(context.file_hash)
+    local request_ok, success, response, code = pcall(
+        self.api.getProgress,
+        self.api,
+        context.file_hash,
+        math.max(tonumber(self.api.timeout) or 25, 10)
+    )
+    if not request_ok then
+        self:logWarn("GrimmLink progress pull failed:", safeToString(success))
+        if manual then
+            self:showMessage(T(_("Remote progress fetch failed:\n%1"), safeToString(success)), 4)
+        end
+        return false
+    end
+    if not success then
+        local _api_error, api_error_class = self:classifyApiOutcome(code, response)
+        self:logWarn("GrimmLink progress pull failed:", safeToString(response or code))
+        if manual then
+            if api_error_class == "permanent_not_found" then
+                self:showMessage(_("No remote progress found for this book"), 3)
+            else
+                self:showMessage(T(_("Remote progress fetch failed:\n%1"), safeToString(response)), 4)
+            end
+        end
+        return false
+    end
+    if self.current_session ~= context.session then
+        return false
+    end
+    self:finishProgressPull(context, state, response, code, manual, true)
+    return true
+end
+
+function Grimmlink:maybePullRemoteProgress(file_hash, file_path, book_id, book_file_id, silent)
+    if not self.db or not self.auto_pull_on_open or not file_hash or file_hash == "" then
+        return
+    end
+    if not self:isTrackingEnabled(file_hash, file_path) then
+        return
+    end
+    if not self:isOnline() then
+        return
+    end
+    local session = self.current_session
+    if not session or session.file_hash ~= file_hash then
+        return
+    end
+    self:startProgressPull({
+        session = session,
+        file_hash = file_hash,
+        file_path = file_path,
+        book_id = book_id,
+        book_file_id = book_file_id,
+    }, false)
+end
+
+function Grimmlink:manualPullProgress()
+    local session = self.current_session
+    if not session then
+        self:showMessage(_("No book currently open"), 3)
+        return
+    end
+    local context = {
+        session = session,
+        file_hash = session.file_hash,
+        file_path = session.file_path,
+        book_id = session.book_id,
+        book_file_id = session.book_file_id,
+    }
+    local function start()
+        if self.current_session == session then
+            self:startProgressPull(context, true)
+        end
+    end
+    if UIManager and type(UIManager.scheduleIn) == "function" then
+        UIManager:scheduleIn(0.1, start)
+    else
+        start()
+    end
 end
 
 function Grimmlink:resolveCurrentDocumentBookId(preferred_book_id)

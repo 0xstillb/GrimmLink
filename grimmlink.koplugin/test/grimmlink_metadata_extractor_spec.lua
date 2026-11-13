@@ -97,6 +97,32 @@ describe("GrimmLink metadata extractor", function()
         assert.are.equal(1, extracted.counts.bookmarks_count)
     end)
 
+    it("preserves GrimmLink remote bookmark identity when extracting it for edits", function()
+        local Extractor = require("grimmlink_metadata_extractor")
+        local doc_settings = {
+            readSetting = function(_, key)
+                if key == "annotations" then
+                    return {{
+                        page = 251,
+                        text = "Page 251",
+                        datetime = "2026-11-12 20:00:00",
+                        grimmlink_source = "remote",
+                        grimmlink_remote_id = "bm-812",
+                        grimmlink_dedupe_key = "bookmark:25:812",
+                    }}
+                end
+                return nil
+            end,
+        }
+
+        local extracted = Extractor.extract({ doc_settings = doc_settings })
+
+        assert.are.equal(1, #extracted.bookmarks)
+        assert.are.equal("remote", extracted.bookmarks[1].grimmlink_source)
+        assert.are.equal("bm-812", extracted.bookmarks[1].grimmlink_remote_id)
+        assert.are.equal("bookmark:25:812", extracted.bookmarks[1].grimmlink_dedupe_key)
+    end)
+
     it("falls back to loading doc settings by file path", function()
         package.preload["docsettings"] = function()
             return {

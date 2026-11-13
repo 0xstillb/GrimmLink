@@ -181,6 +181,16 @@ GrimmLink includes a metadata sync layer for richer reading data.
 
 Supported metadata areas:
 
+Metadata sync keeps PDF page numbers and EPUB locations in their respective
+formats. If an item cannot be applied locally, it remains available to retry.
+Disabling a metadata type defers its incoming items until that type is enabled.
+Remote bookmark and annotation deletions are applied when their local identity
+can be matched; the current book uses KOReader's bookmark removal API.
+Pulled EPUB bookmarks are added to the open reader's live annotation list, so
+they appear immediately without reopening the book. Grimmory CFI locations are
+converted to KOReader XPointers before application; a failed conversion stays
+pending for retry rather than creating a bookmark at the wrong position.
+
 - ⭐ ratings
 - ✍️ annotations
 - 🔖 bookmarks
@@ -286,7 +296,7 @@ KOReader → Tools / Plugins → GrimmLink
 
 Open the GrimmLink settings menu and configure the connection to your GrimmLink Adapter V2 server.
 
-> 🔗 Deploy Adapter V2 and link the KOSync account to a Grimmory account before connecting the plugin.
+> 🔗 Deploy Adapter V2 and connect its Metadata setup to the same Grimmory account you use for KOReader. On first plugin authentication, the Adapter verifies the KOSync key and links that matching account automatically.
 
 ### 🔐 Required settings
 
@@ -296,6 +306,15 @@ Open the GrimmLink settings menu and configure the connection to your GrimmLink 
 | Username | KOSync username configured in Grimmory |
 | KOSync password | Plain KOSync password configured in Grimmory; the plugin computes its MD5 key. Re-enter it if an older setup stored a digest. |
 | Device name | Display name for this KOReader device |
+
+`Test Connection` allows up to 10 seconds for authentication. The first request
+may also create the Adapter's verified same-user link before it returns a
+session.
+
+When Auto pull on open is enabled, GrimmLink waits for the document to become
+ready and checks its remote progress by content hash. It shows a choice when the
+remote position is newer or conflicts with the local position; matching positions
+do not trigger a dialog. The first authenticated request may take up to 10 seconds.
 
 ### ✅ Recommended settings
 

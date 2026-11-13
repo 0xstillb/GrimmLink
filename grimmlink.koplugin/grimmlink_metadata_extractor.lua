@@ -151,6 +151,9 @@ local function normalizeEntry(entry)
         pos0 = safeToString(entry.pos0),
         pos1 = safeToString(entry.pos1),
         location = safeToString(entry.location),
+        grimmlink_source = safeToString(entry.grimmlink_source),
+        grimmlink_remote_id = safeToString(entry.grimmlink_remote_id),
+        grimmlink_dedupe_key = safeToString(entry.grimmlink_dedupe_key),
     }
     return normalized
 end
@@ -216,6 +219,9 @@ local function extractAnnotations(doc_settings, live_annotations)
                     drawer = normalized.drawer,
                     pos0 = normalized.pos0,
                     pos1 = normalized.pos1,
+                    grimmlink_source = normalized.grimmlink_source,
+                    grimmlink_remote_id = normalized.grimmlink_remote_id,
+                    grimmlink_dedupe_key = normalized.grimmlink_dedupe_key,
                 }
             elseif kind == "bookmark" then
                 bookmarks[#bookmarks + 1] = {
@@ -228,6 +234,9 @@ local function extractAnnotations(doc_settings, live_annotations)
                     notes = normalized.note,
                     datetime = normalized.datetime,
                     chapter = normalized.chapter,
+                    grimmlink_source = normalized.grimmlink_source,
+                    grimmlink_remote_id = normalized.grimmlink_remote_id,
+                    grimmlink_dedupe_key = normalized.grimmlink_dedupe_key,
                 }
             end
         end

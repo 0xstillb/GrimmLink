@@ -50,6 +50,9 @@ function Grimmlink:startSession()
     end
 
     local file_path = tostring(self.ui.document.file)
+    if self.current_session and self.current_session.file_path == file_path then
+        return
+    end
     local cached = self:resolveBookByFilePath(file_path)
     local file_hash = cached and cached.file_hash or nil
     if not file_hash or file_hash == "" then
@@ -57,13 +60,9 @@ function Grimmlink:startSession()
     end
 
     local tracking_enabled = self:isTrackingEnabled(file_hash, file_path)
-    local matched = nil
-    if tracking_enabled then
-        matched = self:resolveBookByHash(file_path, file_hash, true)
-    end
-    local book_id = maybeNumber(matched and matched.book_id or (cached and cached.book_id or nil))
-    local book_file_id = maybeNumber(matched and matched.bookFileId or (cached and cached.book_file_id or nil))
-    local title = matched and matched.title or (cached and cached.title or sanitizeTitle(file_path))
+    local book_id = maybeNumber(cached and cached.book_id or nil)
+    local book_file_id = maybeNumber(cached and cached.book_file_id or nil)
+    local title = cached and cached.title or sanitizeTitle(file_path)
     local start_snapshot = self:getCurrentProgressSnapshot(file_hash, file_path, book_id, book_file_id)
 
     self.current_session = {
@@ -77,18 +76,48 @@ function Grimmlink:startSession()
         book_type = self:getBookType(file_path),
         tracking_enabled = tracking_enabled,
     }
+    local session = self.current_session
 
     local function doNetworkSync()
-        -- Clear handle first so this task is not reused across sessions.
+        if self.current_session ~= session then
+            return
+        end
+        -- Clear handle only after confirming this is still the active session.
         self._scheduled_session_open_sync = nil
-        if not self.current_session or self.current_session.file_hash ~= file_hash then
+        if session.tracking_enabled == false then
             return
         end
-        if self.current_session.tracking_enabled == false then
-            return
-        end
-        self:invokeSafely("session open sync", function()
+        local sync_ok, sync_result = self:invokeSafely("session open sync", function()
+            -- Pull by content hash before resolving book metadata. Progress lookup
+            -- does not need a book ID, and a blocking book lookup must not prevent
+            -- the open-time jump prompt from being requested.
             self:maybePullRemoteProgress(file_hash, file_path, book_id, book_file_id, true)
+            if self.current_session ~= session then
+                return
+            end
+        end, {}, { silent = true })
+        if not sync_ok then
+            self:logWarn("GrimmLink session open sync failed:", tostring(sync_result))
+        end
+        local function finishOpenSync()
+            if self.current_session ~= session then return end
+            self:invokeSafely("session open metadata", function()
+            -- The shelf/path cache normally supplies the book ID. Resolve only
+            -- when it is absent; the progress pull itself is hash-addressed.
+            if not book_id then
+                local matched = self:resolveBookByHash(file_path, file_hash, true)
+                if matched then
+                    book_id = maybeNumber(matched.book_id) or book_id
+                    book_file_id = maybeNumber(matched.bookFileId or matched.book_file_id) or book_file_id
+                    title = matched.title or title
+                    session.book_id = book_id
+                    session.book_file_id = book_file_id
+                    session.book_title = title
+                end
+            end
+            if self.current_session ~= session then
+                return
+            end
             if self:isOnline() then
                 self:schedulePendingSync("session open pending sync", 0.75, {
                     progress_limit = 10,
@@ -96,7 +125,13 @@ function Grimmlink:startSession()
                     respect_cooldown = true,
                 })
             end
-        end, {}, { silent = true })
+            end, {}, { silent = true })
+        end
+        if UIManager and type(UIManager.scheduleIn) == "function" then
+            UIManager:scheduleIn(1.25, finishOpenSync)
+        else
+            finishOpenSync()
+        end
     end
 
     if UIManager and type(UIManager.scheduleIn) == "function" then
@@ -104,7 +139,7 @@ function Grimmlink:startSession()
             pcall(UIManager.unschedule, UIManager, self._scheduled_session_open_sync)
         end
         self._scheduled_session_open_sync = doNetworkSync
-        UIManager:scheduleIn(0.5, doNetworkSync)
+        UIManager:scheduleIn(1.0, doNetworkSync)
     else
         doNetworkSync()
     end

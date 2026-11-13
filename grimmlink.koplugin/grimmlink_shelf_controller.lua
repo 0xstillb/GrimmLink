@@ -997,7 +997,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                     return grimmlink_self._shelf_sync_cancelled
                 end,
             }
-            local ok_dl, dl_err = pcall(function()
+            local ok_call, download_ok, dl_err = pcall(function()
                 return grimmlink_self.shelf_sync:executeDownload(
                     item, plan.cleanup.shelf_id, plan.cleanup.sync_start, dl_opts)
             end)
@@ -1007,7 +1007,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                 return
             end
 
-            if ok_dl and dl_err then
+            if ok_call and download_ok then
                 result.synced = result.synced + 1
                 if not silent then
                     local est = (book.fileSizeKb or 0) * 1024
@@ -1016,8 +1016,9 @@ function Grimmlink:syncShelfNow(silent, opts)
                 end
             else
                 result.failed = result.failed + 1
+                local failure_reason = ok_call and dl_err or download_ok
                 local err = "Download failed bookId=" .. tostring(item.book_id)
-                    .. ": " .. safeToString(dl_err)
+                    .. ": " .. safeToString(failure_reason or "unknown error")
                 result.errors[#result.errors + 1] = err
                 logger.warn("GrimmLink:", err)
             end
