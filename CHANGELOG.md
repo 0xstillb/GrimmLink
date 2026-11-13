@@ -34,6 +34,22 @@
 - Increased the connection-test authentication timeout so first-use Adapter account linking can finish its Grimmory verification round trips without a false network timeout.
 - Ignore LuaJIT `function: 0x...` values when choosing a shelf-download hash, and resolve the verified current hash from Adapter by book ID instead.
 
+### Fixes
+- Convert pulled EPUB bookmark CFIs to KOReader XPointers and add bookmarks to the live reader list; a failed conversion stays retryable instead of being placed at a guessed location.
+- Preserve Adapter bookmark identities when re-queueing edits, and avoid sending a duplicate create after pulling remote PDF bookmarks.
+- Read Adapter batch results correctly, preserve PDF format in queued metadata, and keep failed or disabled pull items available for retry.
+- Preserve Adapter pagination cursors and send the latest queued rating without replaying older scores.
+- Apply remote bookmark and annotation deletions by matching identity, and clear local ratings on remote reset.
+- Retry starting the reading session when the document is not ready yet, allow cold authentication time for progress pulls, and show the progress prompt before resolving book metadata.
+- Defer remote book resolution until after the KOReader reader has had time to finish its initial document render.
+- Defer manual progress pulls until after the reader menu closes, and skip the jump-choice dialog when both devices are already at the same position.
+- Defer automatic and manual V2 progress pulls until the reader UI is settled, using KOReader's built-in HTTP client so Android does not depend on external shell tools.
+- Avoid shadowing KOReader's gettext function in progress-sync error handling, which could raise a Lua exception when a V2 progress request failed.
+- Launch V2 background progress pulls without a fragile shell preflight, and let the request script select Android's absolute BusyBox path or report the real process error.
+- Allocate background-request files inside KOReader's writable cache because Android's Lua runtime may not implement `os.tmpname()`.
+- Increased the connection-test authentication timeout so first-use Adapter account linking can finish its Grimmory verification round trips without a false network timeout.
+- Ignore LuaJIT `function: 0x...` values when choosing a shelf-download hash, and resolve the verified current hash from Adapter by book ID instead.
+
 ### Adapter V2 migration
 - Switched KOReader requests to Adapter V2 sessions, bearer authentication, verified book resolution, native progress payloads, regular shelves, and hash-checked downloads.
 - Clarified that the password field takes the plain KOSync password and always hashes it locally, including when the password looks like a 32-character hex string.
