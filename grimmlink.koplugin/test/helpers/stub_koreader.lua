@@ -4,6 +4,7 @@ local STUB_KEYS = {
     "ui/widget/inputdialog",
     "ui/widget/infomessage",
     "ui/uimanager",
+    "ui/trapper",
     "ui/widget/container/widgetcontainer",
     "ui/widget/confirmbox",
     "ui/widget/buttondialog",
@@ -120,6 +121,13 @@ local function install()
             return o
         end
         return WidgetContainer
+    end
+
+    package.preload["ui/trapper"] = function()
+        return {
+            wrap = function(_, task) task() end,
+            dismissableRunInSubprocess = function(_, task) return true, task() end,
+        }
     end
 
     package.preload["ui/widget/confirmbox"] = function()

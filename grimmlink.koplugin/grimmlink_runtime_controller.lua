@@ -1,4 +1,5 @@
 local M = {}
+local has_trapper, Trapper = pcall(require, "ui/trapper")
 
 function M.install(Grimmlink, deps)
     deps = deps or {}
@@ -238,6 +239,29 @@ function Grimmlink:runAfterUiSettles(callback)
     else
         callback()
     end
+end
+
+function Grimmlink:canRunAdapterTask()
+    return has_trapper and type(Trapper.dismissableRunInSubprocess) == "function"
+end
+
+function Grimmlink:runAdapterTask(task, on_done, trap_widget)
+    local function execute()
+        local ok, result = pcall(task)
+        if ok then return result end
+        logger.warn("GrimmLink: background Adapter operation raised an error")
+        return { success = false, response = _("Adapter operation failed") }
+    end
+    if not self:canRunAdapterTask() then
+        return on_done(true, execute())
+    end
+    self:runAfterUiSettles(function()
+        Trapper:wrap(function()
+            local completed, result = Trapper:dismissableRunInSubprocess(execute, trap_widget or {})
+            on_done(completed, result)
+        end)
+    end)
+    return true
 end
 
 end

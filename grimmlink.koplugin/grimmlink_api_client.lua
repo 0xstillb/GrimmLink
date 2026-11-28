@@ -1,5 +1,6 @@
 local http = require("socket.http")
 local https = require("ssl.https")
+local _ok_socket, socket = pcall(require, "socket")
 local ltn12 = require("ltn12")
 local json = require("json")
 local logger = require("logger")
@@ -200,7 +201,12 @@ local function summarizeUrlForLogs(url)
     return text:gsub("%?.*$", "")
 end
 
-function APIClient:_performRequest(base_url, method, path, body, extra_headers, timeout_sec)
+function APIClient:_performRequest(base_url, method, path, body, extra_headers, timeout_sec, without_auth)
+    local request_started = _ok_socket and socket.gettime and socket.gettime() or os.time()
+    local function elapsedMilliseconds()
+        local now = _ok_socket and socket.gettime and socket.gettime() or os.time()
+        return math.max(0, math.floor((now - request_started) * 1000 + 0.5))
+    end
     local url = tostring(base_url or "") .. tostring(path or "")
     self:log("info", "GrimmLink API:", method, summarizeUrlForLogs(url))
 
@@ -210,10 +216,11 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
     local headers = cloneHeaders(extra_headers)
     headers["Accept"] = headers["Accept"] or "application/json"
 
-    if tostring(path):find("/auth/session", 1, true) and self.username ~= "" and self.password ~= "" then
+    if not without_auth and method == "POST" and path == self:_apiPath("/auth/session")
+        and self.username ~= "" and self.password ~= "" then
         headers["x-auth-user"] = self.username
         headers["x-auth-key"] = self:_resolveAuthKey()
-    elseif self.session_token then
+    elseif not without_auth and self.session_token then
         headers["Authorization"] = "Bearer " .. self.session_token
     end
 
@@ -249,6 +256,7 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
             headers = response_headers,
             transport_error = true,
             url = url,
+            elapsed_ms = elapsedMilliseconds(),
         }
     end
 
@@ -266,6 +274,7 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
             headers = response_headers,
             transport_error = false,
             url = url,
+            elapsed_ms = elapsedMilliseconds(),
         }
     end
 
@@ -278,6 +287,7 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
         headers = response_headers,
         transport_error = false,
         url = url,
+        elapsed_ms = elapsedMilliseconds(),
     }
 end
 
@@ -292,7 +302,7 @@ local function parseUtcTimestamp(value)
 end
 
 function APIClient:hasActiveSession()
-    return self.session_token ~= nil
+    return type(self.session_token) == "string" and self.session_token ~= ""
         and (not self.session_expires_at or os.time() < self.session_expires_at - 60)
 end
 
@@ -332,6 +342,7 @@ function APIClient:request(method, path, body, extra_headers, timeout_sec)
         used_fallback = false,
         fallback_attempted = false,
         fallback_success = false,
+        elapsed_ms = primary.elapsed_ms,
     }
 
     if primary.transport_error and self.fallback_url and self.fallback_url ~= "" and self.fallback_url ~= self.server_url then
@@ -386,7 +397,7 @@ function APIClient:testAuth(timeout_sec)
         nil,
         timeout_sec
     )
-    if success and type(response) == "table" and type(response.accessToken) == "string" then
+    if success and type(response) == "table" and type(response.accessToken) == "string" and response.accessToken ~= "" then
         self.session_token = response.accessToken
         self.session_expires_at = parseUtcTimestamp(response.expiresAt)
         return true, response, code, details
@@ -395,6 +406,73 @@ function APIClient:testAuth(timeout_sec)
         return false, "Adapter session response has no access token", code, details
     end
     return false, response or ("HTTP " .. tostring(code or "?")), code, details
+end
+
+function APIClient:_probeDirectTcp(timeout_sec)
+    if not _ok_socket or type(socket.tcp) ~= "function" then
+        return { available = false, error = "LuaSocket TCP is unavailable" }
+    end
+    local host, port = self.server_url:match("^https?://([^/:]+):(%d+)")
+    if not host then host = self.server_url:match("^https?://([^/:]+)") end
+    if not host then return { available = false, error = "Invalid Adapter URL" } end
+    port = tonumber(port) or (self.server_url:match("^https://") and 443 or 80)
+    local tcp = socket.tcp()
+    if not tcp then return { available = false, error = "Cannot create LuaSocket TCP connection" } end
+    pcall(tcp.settimeout, tcp, timeout_sec or 2)
+    local started = _ok_socket and socket.gettime and socket.gettime() or os.time()
+    local connected, err = tcp:connect(host, port)
+    local ended = _ok_socket and socket.gettime and socket.gettime() or os.time()
+    pcall(tcp.close, tcp)
+    return {
+        available = connected == 1 or connected == true,
+        elapsed_ms = math.max(0, math.floor((ended - started) * 1000 + 0.5)),
+        error = connected and nil or tostring(err or "TCP connection failed"),
+    }
+end
+
+function APIClient:checkConnection(auth_timeout, probe_timeout)
+    local function connectionFailure(message, code, details, request_elapsed_ms)
+        details.request_elapsed_ms = request_elapsed_ms
+        if not code then
+            local health_started = _ok_socket and socket.gettime and socket.gettime() or os.time()
+            local health = self:_performRequest(self.server_url, "GET", "/healthcheck", nil, nil, 2, true)
+            details.adapter_health_code = health.code
+            details.adapter_health_ok = health.success and type(health.response) == "table" and health.response.status == "ok"
+            details.adapter_health_elapsed_ms = health.elapsed_ms
+            details.adapter_health_error = health.transport_error and tostring(health.response) or nil
+            details.http_proxy_configured = http.PROXY ~= nil and http.PROXY ~= ""
+            local tcp = self:_probeDirectTcp(2)
+            details.direct_tcp_available = tcp.available
+            details.direct_tcp_elapsed_ms = tcp.elapsed_ms
+            details.direct_tcp_error = tcp.error
+        end
+        return false, message, code, details
+    end
+
+    if self:hasActiveSession() then
+        -- Adapter V2 protects this small, read-only response with its Reader credentials dependency.
+        local probe = self:_performRequest(self.server_url, "GET", self:_apiPath("/books/read-statuses"), nil, nil, probe_timeout)
+        local details = { connection_stage = "session_check", request_elapsed_ms = probe.elapsed_ms }
+        if probe.success then
+            local response = probe.response
+            if type(response) == "table" and type(response.statuses) == "table" and #response.statuses > 0 then
+                return true, nil, probe.code, details
+            end
+            return false, "Invalid Adapter read-status response", probe.code, details
+        end
+        if probe.code ~= 401 or probe.response ~= "Adapter session is invalid or expired." then
+            return connectionFailure(probe.response, probe.code, details, probe.elapsed_ms)
+        end
+        self.session_token = nil
+        self.session_expires_at = nil
+    end
+
+    local ok, response, code, details = self:testAuth(auth_timeout)
+    details = details or {}
+    details.connection_stage = "session_create"
+    details.request_elapsed_ms = details.request_elapsed_ms or details.elapsed_ms
+    if ok then return true, nil, code, details end
+    return connectionFailure(response, code, details, details.request_elapsed_ms)
 end
 
 function APIClient:getBookByHash(book_hash)
@@ -818,6 +896,13 @@ function APIClient:pullMetadataBatch(payload)
     return self:submitMetadataBatch(payload)
 end
 
+local function firstNonemptyString(...)
+    for i = 1, select("#", ...) do
+        local value = select(i, ...)
+        if type(value) == "string" and value ~= "" then return value end
+    end
+end
+
 function APIClient:normalizeShelfObject(shelf)
     if type(shelf) ~= "table" then
         return nil
@@ -827,12 +912,12 @@ function APIClient:normalizeShelfObject(shelf)
     local normalized = {
         id = shelf_id,
         shelfId = shelf_id,
-        name = shelf.name or shelf.title,
+        name = firstNonemptyString(shelf.name, shelf.title),
         type = shelf_type,
         shelfType = shelf_type,
-        bookCount = shelf.bookCount or shelf.book_count,
-        description = shelf.description,
-        visibility = shelf.visibility,
+        bookCount = tonumber(shelf.bookCount) or tonumber(shelf.book_count),
+        description = firstNonemptyString(shelf.description),
+        visibility = firstNonemptyString(shelf.visibility),
     }
     return normalized
 end
@@ -841,25 +926,24 @@ function APIClient:normalizeShelfBookObject(book)
     if type(book) ~= "table" then
         return nil
     end
-    local resolved_file_name = book.fileName or book.originalFileName or book.original_file_name
-    local extension = extractExtension(book.extension) or extractExtension(resolved_file_name)
+    local resolved_file_name = firstNonemptyString(book.fileName, book.originalFileName, book.original_file_name)
+    local extension = extractExtension(firstNonemptyString(book.extension)) or extractExtension(resolved_file_name)
     local format = normalizeBookFormat(
-        book.fileFormat or book.file_format or book.bookType or book.book_type or extension
+        firstNonemptyString(book.fileFormat, book.file_format, book.bookType, book.book_type, extension)
     )
-    local book_hash = type(book.bookHash) == "string" and book.bookHash ~= "" and book.bookHash
-        or (type(book.hash) == "string" and book.hash ~= "" and book.hash or nil)
+    local book_hash = firstNonemptyString(book.bookHash, book.hash)
     local normalized = {
         bookId = tonumber(book.bookId or book.id or book.book_id),
         bookFileId = tonumber(book.bookFileId or book.book_file_id),
-        title = book.title,
-        author = book.author,
+        title = firstNonemptyString(book.title),
+        author = firstNonemptyString(book.author),
         fileName = resolved_file_name,
-        originalFileName = book.originalFileName or book.fileName or book.original_file_name,
+        originalFileName = firstNonemptyString(book.originalFileName, resolved_file_name),
         extension = extension,
         fileFormat = format,
         fileSizeKb = tonumber(book.fileSizeKb or book.file_size_kb),
         fileSize = tonumber(book.fileSize or book.file_size),
-        seriesName = book.seriesName or book.series_name,
+        seriesName = firstNonemptyString(book.seriesName, book.series_name),
         seriesNumber = tonumber(book.seriesNumber or book.series_number),
         bookHash = book_hash,
         hash = book_hash,
@@ -872,7 +956,7 @@ function APIClient:getShelves(shelf_type)
     local normalized_type = normalizeShelfType(shelf_type)
     if normalized_type == "magic" then return false, "Magic shelves are not supported by Adapter V2", 501 end
 
-    local success, code, response = self:request("GET", path)
+    local success, code, response = self:request("GET", path, nil, nil, math.max(30, self.timeout))
     if success and type(response) == "table" then
         local raw_list = response
         if type(response.content) == "table" then
@@ -899,38 +983,45 @@ function APIClient:getShelfBooks(shelf_id, shelf_type)
     local normalized_type = normalizeShelfType(shelf_type)
     if normalized_type == "magic" then return false, "Magic shelves are not supported by Adapter V2", 501 end
     local primary_path = self:_apiPath("/shelves/" .. tostring(shelf_id) .. "/items")
-    local success, code, response = self:request(
-        "GET",
-        primary_path
-    )
-
-    if success and type(response) == "table" then
-        local raw_list = response
-        if type(response.content) == "table" then
-            raw_list = response.content
-        elseif type(response.items) == "table" then
-            raw_list = response.items
+    local page_size = 100 -- Adapter V2 caps each response at 100 books.
+    local books, seen_ids = {}, {}
+    local offset = 0
+    while true do
+        local path = primary_path .. "?limit=" .. page_size .. "&offset=" .. offset
+        local success, code, response = self:request("GET", path, nil, nil, math.max(30, self.timeout))
+        if not success then return false, response or ("HTTP " .. tostring(code or "?")), code end
+        if type(response) ~= "table" then return false, "Invalid Adapter shelf response", code end
+        local page = response.content or response.items or response
+        if type(page) ~= "table" or next(page) ~= nil and page[1] == nil then
+            return false, "Invalid Adapter shelf response", code
         end
-
-        local normalized_books = {}
-        if type(raw_list) == "table" then
-            for _, book in ipairs(raw_list) do
-                local normalized_book = self:normalizeShelfBookObject(book)
-                if normalized_book then
-                    normalized_books[#normalized_books + 1] = normalized_book
-                end
+        -- Overlap adjacent pages so a shifted or repeated page is never used for cleanup.
+        local start = 1
+        if offset > 0 then
+            local boundary = self:normalizeShelfBookObject(page[1])
+            if not boundary or boundary.bookId ~= books[#books].bookId then
+                return false, "Adapter shelf changed while loading. Try syncing again.", code
             end
+            start = 2
         end
-        return true, normalized_books, code
+        for i = start, #page do
+            local book = self:normalizeShelfBookObject(page[i])
+            if not book or not book.bookId or seen_ids[book.bookId] then
+                return false, "Adapter returned invalid or duplicate shelf book IDs", code
+            end
+            seen_ids[book.bookId] = true
+            books[#books + 1] = book
+        end
+        if #page < page_size then return true, books, code end
+        offset = offset + #page - 1
     end
-    return false, response or ("HTTP " .. tostring(code or "?")), code
 end
 
 function APIClient:getBooksInShelf(shelf_id, shelf_type)
     return self:getShelfBooks(shelf_id, shelf_type)
 end
 
-function APIClient:resolveDownloadHash(book_id, hinted_hash)
+function APIClient:resolveDownloadHash(book_id, hinted_hash, timeout_sec)
     if type(hinted_hash) == "string" then
         hinted_hash = hinted_hash:match("^%s*(.-)%s*$")
         -- KOReader/LuaJIT can stringify a function-valued metadata field as
@@ -941,7 +1032,7 @@ function APIClient:resolveDownloadHash(book_id, hinted_hash)
         end
     end
     local success, code, response = self:request(
-        "GET", self:_apiPath("/books/" .. normalizeNumericId(book_id) .. "/hash")
+        "GET", self:_apiPath("/books/" .. normalizeNumericId(book_id) .. "/hash"), nil, nil, timeout_sec
     )
     if not success then return nil, response or ("HTTP " .. tostring(code or "?")) end
     if type(response) ~= "table" or tonumber(response.bookId) ~= tonumber(book_id)
@@ -969,12 +1060,12 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
     if not self.server_url or self.server_url == "" then
         return false, "Server URL not configured"
     end
-    local book_hash, hash_error = self:resolveDownloadHash(book_id, opts.book_hash)
-    if not book_hash then return false, hash_error end
     if not self:hasActiveSession() then
-        local authenticated, message = self:testAuth()
+        local authenticated, message = self:testAuth(opts.request_timeout)
         if not authenticated then return false, message end
     end
+    local book_hash, hash_error = self:resolveDownloadHash(book_id, opts.book_hash, opts.request_timeout)
+    if not book_hash then return false, hash_error end
 
     local tmp_path = dest_path .. ".tmp"
     local expected_format = inferExpectedFormat(opts.expected_format, dest_path)

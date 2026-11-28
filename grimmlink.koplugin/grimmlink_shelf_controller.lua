@@ -1,4 +1,5 @@
 local M = {}
+local has_device, Device = pcall(require, "device")
 
 function M.install(Grimmlink, deps)
     deps = deps or {}
@@ -121,6 +122,8 @@ function Grimmlink:_confirmCancelSync()
         cancel_text = _("Continue"),
         ok_callback = function()
             grimmlink_self._shelf_sync_cancelled = true
+            local trap = grimmlink_self._shelf_download_trap
+            if trap and trap.dismiss_callback then trap.dismiss_callback() end
         end,
     }
     UIManager:show(box)
@@ -370,6 +373,7 @@ function Grimmlink:syncShelfNow(silent, opts)
     local on_complete = type(opts.on_complete) == "function" and opts.on_complete or nil
     local planning_state = type(opts._planning_state) == "table" and opts._planning_state or nil
     local planning_resume = planning_state ~= nil
+    local fetched_books = opts._fetched_books
 
     if not planning_resume and not self:requireReady({ require_api = true, silent = silent }) then
         return nil
@@ -384,6 +388,10 @@ function Grimmlink:syncShelfNow(silent, opts)
         if not silent then
             self:showMessage(_("Shelf sync module unavailable"), 3)
         end
+        return nil
+    end
+    if self:_isShelfSyncRunning() then
+        if not silent then self:showMessage(_("Shelf sync is already running."), 2) end
         return nil
     end
     local selection = selection_override
@@ -420,8 +428,6 @@ function Grimmlink:syncShelfNow(silent, opts)
     local active_shelf_name = selection.name and selection.name ~= "" and selection.name or tostring(selection.id)
     local active_shelf_type = normalizeShelfType(selection.type)
     local active_download_dir = self:getShelfSyncTargetDownloadDir(active_shelf_type)
-    self._active_sync_shelf_type = active_shelf_type
-    self._active_sync_download_dir = active_download_dir
 
     if active_shelf_type == "magic" and self.use_separate_magic_download_dir then
         if not active_download_dir or active_download_dir == "" then
@@ -438,7 +444,7 @@ function Grimmlink:syncShelfNow(silent, opts)
             return nil
         end
     end
-    if not planning_resume then
+    if not planning_resume and not fetched_books then
         if not self:isOnline() then
             if not silent then
                 self:showMessage(_("No network connection"), 3)
@@ -452,33 +458,58 @@ function Grimmlink:syncShelfNow(silent, opts)
             return nil
         end
     end
-    -- Prevent double-sync.
-    if self:_isShelfSyncRunning() then
-        if not silent then
-            self:showMessage(_("Shelf sync is already running."), 2)
-        end
-        return nil
-    end
-
-    self._shelf_sync_running   = true
-    if not planning_resume then
+    self._active_sync_shelf_type = active_shelf_type
+    self._active_sync_download_dir = active_download_dir
+    self._shelf_sync_running = true
+    if not planning_resume and not fetched_books then
         self._shelf_sync_cancelled = false
     end
 
-    if not silent and not planning_resume then
+    if not silent and not planning_resume and not fetched_books then
         local prefix = active_shelf_type == "magic" and _("Syncing Magic Shelf: %1") or _("Syncing Regular Shelf: %1")
         self:showShelfSyncMessage(T(prefix, active_shelf_name), 2)
     end
 
     local remote_delete_sync = self.two_way_shelf_delete_sync
     local previous_snapshot_token = self:readShelfSnapshotToken(active_shelf_id, active_shelf_type)
-    local preloaded_remote_books = nil
+    local preloaded_remote_books = fetched_books
     local cached_books_age = nil
-    if self.shelf_fast_sync_enabled and not remote_delete_sync and not planning_resume then
+    if self.shelf_fast_sync_enabled and not remote_delete_sync and not planning_resume and not preloaded_remote_books then
         preloaded_remote_books, cached_books_age = self:getCachedShelfBooks(active_shelf_id, active_shelf_type, self.shelf_fast_sync_cache_seconds or 15)
         if preloaded_remote_books and not silent then
             self:showShelfSyncMessage(T(_("Fast Sync: using cached shelf data (%1s old)"), math.max(0, math.floor(tonumber(cached_books_age) or 0))), 2)
         end
+    end
+
+    if not planning_resume and not preloaded_remote_books and self:canRunAdapterTask() then
+        self:runAdapterRequest(function(api)
+            return api:getShelfBooks(active_shelf_id, active_shelf_type)
+        end, function(success, books)
+            self._shelf_sync_running = false
+            self._active_sync_shelf_type = nil
+            self._active_sync_download_dir = nil
+            if success and not self._shelf_sync_cancelled then
+                local resume_opts = {}
+                for key, value in pairs(opts) do resume_opts[key] = value end
+                resume_opts.selection_override = selection
+                resume_opts._fetched_books = books
+                resume_opts._followup_selection = followup_selection
+                resume_opts.suppress_completion_summary = suppress_completion_summary
+                self:syncShelfNow(silent, resume_opts)
+                return
+            end
+            local result = { synced = 0, skipped = 0, failed = 0, deleted = 0, errors = {},
+                shelf_type = active_shelf_type, download_dir = active_download_dir }
+            if success == nil or self._shelf_sync_cancelled then
+                result.cancelled = true
+            else
+                result.errors[1] = T(_("Failed to fetch shelf books: %1"), safeToString(books))
+            end
+            if not silent then self:_showSyncCompletionSummary(result) end
+            self:_broadcastSyncResult(result)
+            if on_complete then pcall(on_complete, result) end
+        end)
+        return nil
     end
 
     local process_pending_shelf_removals = nil
@@ -796,9 +827,10 @@ function Grimmlink:syncShelfNow(silent, opts)
         return nil
     end
 
-    -- Decide whether to use async (curl/wget subprocess) or blocking (LuaSocket).
-    local use_async = self.api:isAsyncDownloadAvailable()
-    if not use_async and not silent then
+    local use_native = self:canRunAdapterTask()
+    local is_android = has_device and type(Device.isAndroid) == "function" and Device:isAndroid()
+    local use_async = not (use_native and is_android) and self.api:isAsyncDownloadAvailable()
+    if not use_async and not use_native and not silent then
         self:showShelfSyncMessage(_("Async downloader unavailable; this device may feel less responsive during downloads."), 4)
     end
 
@@ -859,7 +891,7 @@ function Grimmlink:syncShelfNow(silent, opts)
             grimmlink_self.api._async_available = false
         end
         logger.warn("GrimmLink: disabling async downloader for this sync:", result.async_fallback.reason)
-        if not silent then
+        if not silent and not use_native then
             grimmlink_self:showShelfSyncMessage(
                 _("Async download became unavailable; falling back to blocking downloads."),
                 4
@@ -1026,6 +1058,59 @@ function Grimmlink:syncShelfNow(silent, opts)
         end)
     end
 
+    local function runNativeDownloadForItem(item)
+        local stage = item.dest_path .. ".grimmlink-download"
+        local trap = {}
+        self._shelf_download_trap = trap
+        local total_bytes = (tonumber(item.book and item.book.fileSizeKb) or 0) * 1024
+        if not silent and lfs then
+            local function pollProgress()
+                if self._shelf_download_trap ~= trap or self._shelf_sync_cancelled then return end
+                local bytes = lfs.attributes(stage .. ".tmp", "size")
+                if bytes then self:_updateSyncProgressPct(idx, total, item.title, fmtProgress(bytes, total_bytes)) end
+                UIManager:scheduleIn(0.8, pollProgress)
+            end
+            UIManager:scheduleIn(0.8, pollProgress)
+        end
+        self:runAdapterRequest(function(api)
+            return self.shelf_sync:downloadItemToFile(item, { request_timeout = 30 }, api, stage)
+        end, function(ok, err)
+            self._shelf_download_trap = nil
+            trap.dismiss_callback = nil
+            os.remove(stage .. ".tmp")
+            if ok == nil or self._shelf_sync_cancelled then
+                os.remove(stage)
+                handleCancel()
+                return
+            end
+            if ok then
+                if lfs and lfs.attributes(item.dest_path) then
+                    ok, err = false, _("A file already exists at the download destination")
+                else
+                    ok, err = os.rename(stage, item.dest_path)
+                end
+            end
+            if ok then
+                ok, err = pcall(self.shelf_sync.recordDownload, self.shelf_sync, item,
+                    plan.cleanup.shelf_id, plan.cleanup.sync_start, downloaded_files_to_refresh, downloaded_files_to_refresh_set)
+            end
+            if ok then
+                result.synced = result.synced + 1
+                if not silent then self:_updateSyncProgressPct(idx, total, item.title, fmtProgress(total_bytes, total_bytes)) end
+            else
+                os.remove(stage)
+                result.failed = result.failed + 1
+                result.errors[#result.errors + 1] = safeToString(err)
+                logger.warn("GrimmLink: background shelf download failed:", err)
+            end
+            UIManager:scheduleIn(0.1, startNextDownload)
+        end, trap)
+    end
+
+    local function downloadWithoutShell(item)
+        if use_native then runNativeDownloadForItem(item) else runBlockingDownloadForItem(item, 0.1) end
+    end
+
     -- Helper: finish sync (cleanup + summary + broadcast).
     local function finishSync()
         if not silent then
@@ -1114,7 +1199,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                             .. ": " .. safeToString(start_reason or ok_start),
                         true
                     )
-                    runBlockingDownloadForItem(item, 0.1)
+                    downloadWithoutShell(item)
                     return
                 end
 
@@ -1134,7 +1219,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                         pcall(grimmlink_self.api.cancelAsyncDownload, grimmlink_self.api, active_handle)
                         active_handle = nil
                         disableAsyncForThisSync("async_poll_failed: " .. safeToString(status), false)
-                        runBlockingDownloadForItem(item, 0.1)
+                        downloadWithoutShell(item)
                         return
                     end
 
@@ -1179,7 +1264,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                         if status == "timeout" or exit_code == 127 or exit_code == 126 then
                             active_handle = nil
                             disableAsyncForThisSync(err, exit_code == 127 or exit_code == 126)
-                            runBlockingDownloadForItem(item, 0.1)
+                            downloadWithoutShell(item)
                             return
                         end
                         result.failed = result.failed + 1
@@ -1193,9 +1278,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                 UIManager:scheduleIn(0.8, pollDownload)
             end)
         else
-            -- === BLOCKING PATH: LuaSocket download with progress callback ===
-            -- Works on all devices but UI freezes between progress updates.
-            runBlockingDownloadForItem(item, 0.1)
+            downloadWithoutShell(item)
         end
     end
 
@@ -1480,26 +1563,30 @@ function Grimmlink:showShelfPicker(force_refresh, requested_type)
     end
 
     self:showMessage(_("Fetching shelves from server..."), 2)
-    local ok, shelves = self.api:getShelves(requested_type)
-    if not ok then
-        local cached_list, cache_age = self:getCachedShelfList(300)
-        if cached_list then
-            self:showMessage(_("Using cached shelf list (server not reachable)"), 3)
-            self:showShelfPickerDialog(cached_list, true, cache_age, requested_type)
+    self:runAdapterRequest(function(api)
+        return api:getShelves(requested_type)
+    end, function(ok, shelves)
+        if ok == nil then return end
+        if not ok then
+            local cached_list, cache_age = self:getCachedShelfList(300)
+            if cached_list then
+                self:showMessage(_("Using cached shelf list (server not reachable)"), 3)
+                self:showShelfPickerDialog(cached_list, true, cache_age, requested_type)
+                return
+            end
+            self:showMessage(T(_("Failed to fetch shelves: %1"), safeToString(shelves)), 4)
             return
         end
-        self:showMessage(T(_("Failed to fetch shelves: %1"), safeToString(shelves)), 4)
-        return
-    end
 
-    local shelf_list = self:normalizeShelfList(shelves)
-    if type(shelf_list) ~= "table" or #shelf_list == 0 then
-        self:showMessage(_("No shelves available"), 3)
-        return
-    end
+        local shelf_list = self:normalizeShelfList(shelves)
+        if type(shelf_list) ~= "table" or #shelf_list == 0 then
+            self:showMessage(_("No shelves available"), 3)
+            return
+        end
 
-    self:setShelfListCache(shelf_list)
-    self:showShelfPickerDialog(shelf_list, false, nil, requested_type)
+        self:setShelfListCache(shelf_list)
+        self:showShelfPickerDialog(shelf_list, false, nil, requested_type)
+    end)
 end
 
 function Grimmlink:showShelfTypeChooser(title, on_select)
@@ -1556,39 +1643,45 @@ function Grimmlink:validateShelfIdAndMaybeSave(shelf_id, shelf_type, save_on_suc
     end
 
     self:showMessage(_("Validating shelf access..."), 2)
-    local ok_books, books_or_err, code = self.api:getShelfBooks(normalized_id, normalized_type)
-    if not ok_books then
-        local numeric_code = tonumber(code)
-        if numeric_code == 403 then
-            self:showMessage(_("Shelf exists but is not accessible to this KOReader user"), 4)
-        elseif numeric_code == 404 then
-            self:showMessage(_("Shelf not found for this type or user"), 4)
-        else
-            self:showMessage(T(_("Shelf validation failed: %1"), safeToString(books_or_err)), 4)
-        end
-        return
-    end
-
-    local shelf_name = nil
-    local ok_shelves, shelves = self.api:getShelves(normalized_type)
-    if ok_shelves and type(shelves) == "table" then
-        for _, shelf in ipairs(shelves) do
-            if maybeNumber(shelf.id or shelf.shelfId or shelf.shelf_id) == normalized_id then
-                shelf_name = safeToString(shelf.name or shelf.title)
-                break
+    self:runAdapterRequest(function(api)
+        local ok, books, code = api:getShelfBooks(normalized_id, normalized_type)
+        if not ok then return false, books, code end
+        local ok_shelves, shelves = api:getShelves(normalized_type)
+        local shelf_name = nil
+        if ok_shelves and type(shelves) == "table" then
+            for _, shelf in ipairs(shelves) do
+                if maybeNumber(shelf.id or shelf.shelfId or shelf.shelf_id) == normalized_id then
+                    shelf_name = safeToString(shelf.name or shelf.title)
+                    break
+                end
             end
         end
-    end
-    if not shelf_name or shelf_name == "" then
-        shelf_name = T(_("Shelf #%1"), normalized_id)
-    end
+        return true, { name = shelf_name, count = #books }
+    end, function(ok_books, response, code)
+        if ok_books == nil then return end
+        if not ok_books then
+            local numeric_code = tonumber(code)
+            if numeric_code == 403 then
+                self:showMessage(_("Shelf exists but is not accessible to this KOReader user"), 4)
+            elseif numeric_code == 404 then
+                self:showMessage(_("Shelf not found for this type or user"), 4)
+            else
+                self:showMessage(T(_("Shelf validation failed: %1"), safeToString(response)), 4)
+            end
+            return
+        end
+        local shelf_name = response.name
+        if not shelf_name or shelf_name == "" then
+            shelf_name = T(_("Shelf #%1"), normalized_id)
+        end
 
-    if save_on_success then
-        self:applyShelfSelection(normalized_id, shelf_name, normalized_type)
-        self:showMessage(T(_("Shelf saved: %1 (%2)"), shelf_name, normalized_type), 3)
-    else
-        self:showMessage(T(_("Shelf is accessible: %1 (%2)\nBooks visible: %3"), shelf_name, normalized_type, #(books_or_err or {})), 4)
-    end
+        if save_on_success then
+            self:applyShelfSelection(normalized_id, shelf_name, normalized_type)
+            self:showMessage(T(_("Shelf saved: %1 (%2)"), shelf_name, normalized_type), 3)
+        else
+            self:showMessage(T(_("Shelf is accessible: %1 (%2)\nBooks visible: %3"), shelf_name, normalized_type, response.count), 4)
+        end
+    end)
 end
 
 function Grimmlink:promptAndValidateShelfId(save_on_success)
