@@ -244,7 +244,7 @@ These tools are especially useful when testing on Android-based e-readers, iRead
 
 ### 1. 📥 Download the plugin
 
-Download the latest `grimmlink.koplugin.zip` from the release page.
+Download `grimmlink.koplugin.zip` from [GitHub Releases](https://github.com/0xstillb/GrimmLink/releases). Use v3.0.0 or later with GrimmLink Adapter V2. If upgrading from v2.x, set the plugin's Server URL to your Adapter base URL and sign in with your KOSync credentials.
 
 ### 2. 📂 Extract the plugin
 

@@ -10,7 +10,7 @@
 Always pass `--repo 0xstillb/GrimmLink` explicitly when creating PRs:
 
 ```bash
-gh pr create --repo 0xstillb/GrimmLink --base main ...
+gh pr create --repo 0xstillb/GrimmLink --base Main ...
 ```
 
 Before pushing, ensure local and remote main are aligned:
@@ -18,7 +18,7 @@ Before pushing, ensure local and remote main are aligned:
 ```bash
 git fetch origin --tags
 git rev-parse HEAD
-git rev-parse origin/main
+git rev-parse origin/Main
 ```
 
 Both commit hashes must match after push.
@@ -37,7 +37,7 @@ CI (`release.yml`) จัดการทุกอย่างอัตโนม�
 - section `## Version`
 - ค่า `Version`, `Type`, `Commit`, `Build`
 
-ทั้งหมดต้องตรงกับ GitHub Release ล่าสุดและค่าจาก `grimmlink.koplugin/plugin_version.lua` บน `origin/main` ก่อน commit/push/tag เสมอ
+ทั้งหมดต้องตรงกับ GitHub Release ล่าสุดและค่าจาก `grimmlink.koplugin/plugin_version.lua` บน `origin/Main` ก่อน commit/push/tag เสมอ
 
 ```bash
 # 1. update CHANGELOG.md ใส่ version ใหม่ — ต้องทำก่อน tag เสมอ
@@ -46,7 +46,7 @@ CI (`release.yml`) จัดการทุกอย่างอัตโนม�
 # 2. commit + push ถึง main
 git add CHANGELOG.md README.md
 git commit -m "chore: bump version to v<X.Y.Z>"
-git push origin main
+git push origin Main
 
 # 3. push tag → CI จัดการทุกอย่าง (generate-version, zip, release)
 git tag v<X.Y.Z>
@@ -62,7 +62,7 @@ gh release view v<X.Y.Z> --repo 0xstillb/GrimmLink
 
 ### Version sync rule (mandatory)
 
-`plugin_version.lua` และ `_meta.lua` ต้องถือว่าเป็น source-of-truth จาก `origin/main` หลัง release workflow รันเสร็จเสมอ
+`plugin_version.lua` และ `_meta.lua` ต้องถือว่าเป็น source-of-truth จาก `origin/Main` หลัง release workflow รันเสร็จเสมอ
 
 `README.md` ต้อง sync ตาม source-of-truth นี้ด้วยในสองจุด:
 
@@ -73,18 +73,18 @@ gh release view v<X.Y.Z> --repo 0xstillb/GrimmLink
 
 ```bash
 git fetch origin --tags
-git pull --ff-only origin main
+git pull --ff-only origin Main
 git rev-parse HEAD
-git rev-parse origin/main
+git rev-parse origin/Main
 ```
 
 ทั้งสอง hash ต้องตรงกัน และ `grimmlink.koplugin/plugin_version.lua` ต้องสะท้อน tag ล่าสุดบน remote
 
 CI จะทำให้เอง:
 - รัน `generate-version.sh`
-- สร้าง `grimmlink.koplugin.zip` และ `grimmlink-v<X.Y.Z>.zip`
+- สร้าง `grimmlink.koplugin.zip` และ `grimmlink.koplugin-<X.Y.Z>.zip`
 - สร้าง GitHub Release พร้อม assets และ changelog
-- sync `grimmlink.koplugin/plugin_version.lua` + `_meta.lua` กลับเข้า `origin/main` อัตโนมัติ
+- sync `README.md` + `grimmlink.koplugin/plugin_version.lua` + `_meta.lua` กลับเข้า `origin/Main` อัตโนมัติ
 
 ## Code Layout + File Edit Rules
 
@@ -117,7 +117,7 @@ CI จะทำให้เอง:
 
 - อย่าใส่ manual edits ลงสองไฟล์นี้แล้วคาดหวังว่าจะอยู่ถาวร ถ้ายังไม่ได้แก้ generator ต้นทาง
 - ถ้าต้องเปลี่ยนรูปแบบหรือ field ของไฟล์พวกนี้ ให้แก้ที่ `generate-version.sh` ก่อน
-- หลัง release ต้องถือค่าบน `origin/main` เป็น source-of-truth ของสองไฟล์นี้เสมอ
+- หลัง release ต้องถือค่าบน `origin/Main` เป็น source-of-truth ของสองไฟล์นี้เสมอ
 
 ### Docs and tests must move with structure changes
 
