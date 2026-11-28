@@ -139,6 +139,7 @@ function Grimmlink:refreshApiClient(force_refresh)
     if self:isApiReady() then
         local primary = self:resolveServerUrl(force_refresh)
         self.api:init(primary, self.username, self.password, self.debug_logging)
+        self.api.device_id = self.device_id
         local local_timeout = tonumber(self.local_request_timeout_seconds) or 2
         local remote_timeout = tonumber(self.remote_request_timeout_seconds) or 1
         if local_timeout < 1 then local_timeout = 1 end
@@ -421,10 +422,10 @@ function Grimmlink:testConnection(diagnostics_mode)
     local tested_url = safeToString(self.active_url or self.server_url):gsub("/$", "")
     local current_ssid = self.last_resolved_ssid or self:getCurrentSSID()
     local active_source = self.active_url_source or "unknown"
-    local auth_timeout = 1.5
-    if active_source == "remote" or active_source == "fallback" then
-        auth_timeout = 0.8
-    end
+    -- First-use Adapter login can auto-link the verified KOReader identity to
+    -- the bound Metadata account, which requires several Grimmory round trips.
+    -- Keep the diagnostic timeout long enough for that legitimate cold path.
+    local auth_timeout = 10
     local loading_widget = InfoMessage:new{
         text = _("Testing connection..."),
         timeout = 120,

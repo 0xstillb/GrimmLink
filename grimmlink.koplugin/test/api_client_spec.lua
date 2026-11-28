@@ -641,4 +641,22 @@ describe("GrimmLink API client", function()
         assert.are.equal("verified-hash", hash)
         assert.is_true(captured_request.url:find("/api/grimmlink/v2/books/12/hash", 1, true) ~= nil)
     end)
+
+    it("includes Adapter pagination cursors in metadata pull and batch requests", function()
+        local cursor = "m1.eyJ2IjoxfQ"
+        client.device_id = "reader-1"
+        local path = client:buildMetadataPullPath(12, "hash", nil, cursor, 20)
+        assert.is_not_nil(path:find("cursor=m1%.eyJ2IjoxfQ"))
+        assert.is_not_nil(path:find("deviceId=reader%-1"))
+        local payload = client:buildMetadataBatchPayload(12, "hash", nil, "PDF", "device", "id", nil, {}, {}, cursor, 20)
+        assert.are.equal(cursor, payload.cursor)
+    end)
+
+    it("ignores a Lua function marker as a hinted download hash", function()
+        next_http_response = { body = '{"bookId":12,"bookFileId":34,"bookHash":"verified-hash"}', code = 200 }
+        local hash = client:resolveDownloadHash(12, "function: 0x767bc81dce40")
+        assert.are.equal("verified-hash", hash)
+        assert.is_true(captured_request.url:find("/api/grimmlink/v2/books/12/hash", 1, true) ~= nil)
+        assert.is_nil(captured_request.url:find("function", 1, true))
+    end)
 end)

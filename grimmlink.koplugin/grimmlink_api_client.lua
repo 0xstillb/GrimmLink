@@ -5,11 +5,14 @@ local json = require("json")
 local logger = require("logger")
 local _ok_lfs, lfs = pcall(require, "lfs")
 if not _ok_lfs then lfs = nil end
+local _ok_data_storage, DataStorage = pcall(require, "datastorage")
+if not _ok_data_storage then DataStorage = nil end
 local _ok_ffi, ffi = pcall(require, "ffi")
 if not _ok_ffi then ffi = nil end
 if ffi then pcall(ffi.cdef, "int system(const char *command);") end
 
 local unpack_values = table.unpack or unpack
+local async_request_sequence = 0
 
 local APIClient = {
     timeout = 25,
@@ -418,6 +421,54 @@ local function progressOperationId(payload)
         digest:sub(17, 20), digest:sub(21, 32) }, "-")
 end
 
+function APIClient:normalizeProgressResponse(book_hash, response, code)
+    if type(response) ~= "table" then
+        return false, response or "Invalid progress response", code
+    end
+
+    -- Adapter V2 returns a position object.  Accept the legacy KOReader shape
+    -- as well because an Adapter may be upgraded independently from its
+    -- installed reader plugin during the V2 rollout.
+    local payload = type(response.data) == "table" and response.data or response
+    local position = type(payload.position) == "table" and payload.position or nil
+    local format = tostring(
+        (position and position.format) or payload.fileFormat or payload.format or ""
+    ):upper()
+    local page = tonumber((position and position.page) or payload.currentPage or payload.page)
+    local location
+    if position then
+        location = format == "EPUB" and (position.xpointer or position.cfi) or (page and tostring(page) or nil)
+    else
+        location = payload.location or payload.progress or payload.xpointer or payload.cfi
+        if not location and page then
+            location = tostring(page)
+        end
+    end
+    if not location then
+        return false, "Adapter returned no KOReader position", code
+    end
+    local percentage
+    if position then
+        percentage = (tonumber(payload.fraction) or 0) * 100
+    else
+        percentage = tonumber(payload.percentage)
+        if percentage == nil and payload.fraction ~= nil then
+            percentage = (tonumber(payload.fraction) or 0) * 100
+        end
+    end
+    return true, {
+        bookHash = book_hash, document = book_hash,
+        fileFormat = format, bookType = format,
+        progress = location, location = location,
+        percentage = percentage or 0,
+        percentageIsPercent = true,
+        currentPage = page,
+        totalPages = tonumber((position and position.totalPages) or payload.totalPages),
+        timestamp = tonumber(payload.timestamp) or parseUtcTimestamp(payload.updatedAt),
+        updatedAt = payload.updatedAt, source = payload.source or payload.device,
+    }, code
+end
+
 function APIClient:getProgress(book_hash, timeout_sec)
     local success, code, response = self:request(
         "GET",
@@ -426,22 +477,8 @@ function APIClient:getProgress(book_hash, timeout_sec)
         nil,
         timeout_sec
     )
-    if success and type(response) == "table" then
-        local position = response.position or {}
-        local format = tostring(position.format or ""):upper()
-        local page = tonumber(position.page)
-        local location = format == "EPUB" and position.xpointer or (page and tostring(page) or nil)
-        if not location then return false, "Adapter returned no KOReader position", code end
-        return true, {
-            bookHash = book_hash, document = book_hash,
-            fileFormat = format, bookType = format,
-            progress = location, location = location,
-            percentage = (tonumber(response.fraction) or 0) * 100,
-            percentageIsPercent = true,
-            currentPage = page, totalPages = tonumber(position.totalPages),
-            timestamp = parseUtcTimestamp(response.updatedAt),
-            updatedAt = response.updatedAt, source = response.source,
-        }, code
+    if success then
+        return self:normalizeProgressResponse(book_hash, response, code)
     end
     return false, response or ("HTTP " .. tostring(code or "?")), code
 end
@@ -646,6 +683,7 @@ local function normalizeMetadataCursor(value)
     if text:match("^function:") then
         return nil
     end
+    if text:match("^m1%.[A-Za-z0-9_%-]+$") then return text end
     if text:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d%.%d+Z$")
         or text:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$")
         or text:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d%.%d+[+-]%d%d:%d%d$")
@@ -678,10 +716,8 @@ function APIClient:buildMetadataBatchPayload(book_id, book_hash, book_file_id, f
         device = device,
         deviceId = device_id,
         timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-        -- Keep legacy `since` for the current Instant-based backend contract,
-        -- and send `cursor` for the next stable cursor contract. Only valid
-        -- ISO-8601 timestamp cursors are sent; JSON-null sentinels and legacy
-        -- `function: 0x...` values are omitted entirely.
+        -- Adapter accepts timestamp and opaque m1 pagination cursors.
+        -- Null sentinels and legacy function values are omitted.
         since = normalized_cursor,
         cursor = normalized_cursor,
         limit = pull_limit,
@@ -727,6 +763,9 @@ function APIClient:buildMetadataPullPath(book_id, book_hash, book_file_id, curso
     if normalized_cursor then
         query[#query + 1] = "cursor=" .. self:_urlEncode(normalized_cursor)
     end
+    if type(self.device_id) == "string" and self.device_id ~= "" then
+        query[#query + 1] = "deviceId=" .. self:_urlEncode(self.device_id)
+    end
 
     local normalized_limit = tonumber(limit)
     if normalized_limit then
@@ -767,7 +806,7 @@ end
 function APIClient:submitMetadataBatch(payload)
     local success, code, response = self:request("POST", self:_apiPath("/syncs/metadata/batch"), payload)
     if success then
-        if type(response) == "table" and type(response.push) == "table" and response.results == nil then
+        if type(response) == "table" and type(response.push) == "table" and type(response.push.results) == "table" then
             response.results = response.push.results
         end
         return true, response, code
@@ -807,6 +846,8 @@ function APIClient:normalizeShelfBookObject(book)
     local format = normalizeBookFormat(
         book.fileFormat or book.file_format or book.bookType or book.book_type or extension
     )
+    local book_hash = type(book.bookHash) == "string" and book.bookHash ~= "" and book.bookHash
+        or (type(book.hash) == "string" and book.hash ~= "" and book.hash or nil)
     local normalized = {
         bookId = tonumber(book.bookId or book.id or book.book_id),
         bookFileId = tonumber(book.bookFileId or book.book_file_id),
@@ -820,8 +861,8 @@ function APIClient:normalizeShelfBookObject(book)
         fileSize = tonumber(book.fileSize or book.file_size),
         seriesName = book.seriesName or book.series_name,
         seriesNumber = tonumber(book.seriesNumber or book.series_number),
-        bookHash = book.bookHash or book.hash,
-        hash = book.hash or book.bookHash,
+        bookHash = book_hash,
+        hash = book_hash,
     }
     return normalized
 end
@@ -890,7 +931,15 @@ function APIClient:getBooksInShelf(shelf_id, shelf_type)
 end
 
 function APIClient:resolveDownloadHash(book_id, hinted_hash)
-    if hinted_hash and hinted_hash ~= "" then return tostring(hinted_hash) end
+    if type(hinted_hash) == "string" then
+        hinted_hash = hinted_hash:match("^%s*(.-)%s*$")
+        -- KOReader/LuaJIT can stringify a function-valued metadata field as
+        -- `function: 0x...`. That is not a content hash; ignore it and ask the
+        -- Adapter for the verified current hash by book ID instead.
+        if hinted_hash ~= "" and not hinted_hash:match("^function:") then
+            return hinted_hash
+        end
+    end
     local success, code, response = self:request(
         "GET", self:_apiPath("/books/" .. normalizeNumericId(book_id) .. "/hash")
     )
@@ -1112,36 +1161,57 @@ local function removeAsyncRequestArtifacts(handle)
     os.remove(handle.script_path)
 end
 
---- Start a metadata GET in a background curl/wget process.
+local function allocateAsyncRequestPrefix()
+    local data_dir = nil
+    if DataStorage and type(DataStorage.getDataDir) == "function" then
+        local ok, value = pcall(DataStorage.getDataDir, DataStorage)
+        if ok and type(value) == "string" and value ~= "" then
+            data_dir = value:gsub("/$", "")
+        end
+    end
+    if not data_dir then
+        local env_tmp = os.getenv("TMPDIR")
+        if type(env_tmp) == "string" and env_tmp ~= "" then
+            data_dir = env_tmp:gsub("/$", "")
+        end
+    end
+    if not data_dir then
+        return nil
+    end
+
+    local cache_dir = data_dir .. "/cache"
+    if lfs and not lfs.attributes(cache_dir) then
+        pcall(lfs.mkdir, cache_dir)
+    end
+    async_request_sequence = async_request_sequence + 1
+    return string.format(
+        "%s/grimmlink-async-%d-%d",
+        cache_dir,
+        os.time(),
+        async_request_sequence
+    )
+end
+
+--- Start a JSON GET in a background HTTP process.
 --- Returns a pollable handle, or nil + an error string.
-function APIClient:startAsyncMetadataPull(book_id, book_hash, book_file_id, cursor, limit, item_type, opts)
+function APIClient:startAsyncJSONGet(path, opts)
     opts = opts or {}
     if not self.server_url or self.server_url == "" then
         return nil, "Server URL not configured"
     end
     if not self:hasActiveSession() then
-        local authenticated, message = self:testAuth()
-        if not authenticated then return nil, message end
+        return nil, "No active Adapter session"
     end
-    if not self:isAsyncDownloadAvailable() then
+    if not self:isAsyncJSONGetAvailable() then
         return nil, "Background HTTP tools are unavailable"
     end
-
-    local path, path_error = self:buildMetadataPullPath(
-        book_id,
-        book_hash,
-        book_file_id,
-        cursor,
-        limit,
-        item_type
-    )
-    if not path then
-        return nil, path_error or "Book context is required"
+    if type(path) ~= "string" or path == "" then
+        return nil, "Request path is required"
     end
 
-    local prefix = opts.temp_prefix or os.tmpname()
+    local prefix = opts.temp_prefix or allocateAsyncRequestPrefix()
     if not prefix or prefix == "" then
-        return nil, "Cannot allocate metadata pull temporary files"
+        return nil, "Cannot allocate background request temporary files"
     end
     os.remove(prefix)
 
@@ -1197,6 +1267,25 @@ run_wget() {
   return $REQ_STATUS
 }
 
+run_busybox_wget() {
+  REQ_BUSYBOX="$1"
+  REQ_URL="$2"
+  "$REQ_BUSYBOX" wget -q -T "$REQ_TIMEOUT" \
+    --header="Authorization: Bearer $GL_TOKEN" \
+    --header="Accept: application/json" \
+    -O "$REQ_BODY" \
+    "$REQ_URL" &
+  echo $! > "$REQ_PID"
+  wait $!
+  REQ_STATUS=$?
+  if [ "$REQ_STATUS" -eq 0 ]; then
+    echo 200 > "$REQ_HTTP"
+  else
+    echo 0 > "$REQ_HTTP"
+  fi
+  return $REQ_STATUS
+}
+
 run_request() {
   if command -v curl >/dev/null 2>&1; then
     run_curl "$1"
@@ -1204,6 +1293,14 @@ run_request() {
   fi
   if command -v wget >/dev/null 2>&1; then
     run_wget "$1"
+    return $?
+  fi
+  if [ -x /system/xbin/busybox ] && /system/xbin/busybox --list 2>/dev/null | /system/xbin/busybox grep -qx wget; then
+    run_busybox_wget /system/xbin/busybox "$1"
+    return $?
+  fi
+  if command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx wget; then
+    run_busybox_wget "$(command -v busybox)" "$1"
     return $?
   fi
   echo 127 > "$REQ_EXIT"
@@ -1255,9 +1352,50 @@ echo "$REQ_STATUS" > "$REQ_EXIT"
     return handle
 end
 
---- Poll a background metadata pull.
+function APIClient:startAsyncProgressPull(book_hash, opts)
+    if not book_hash or book_hash == "" then
+        return nil, "Book hash is required"
+    end
+    -- Session tokens live only in this APIClient instance. KOReader can restart
+    -- while its credentials remain saved, so acquire a token before constructing
+    -- the background request instead of treating a missing in-memory token as
+    -- an unavailable async transport.
+    if not self:hasActiveSession() then
+        local authenticated, message = self:testAuth(opts and opts.timeout)
+        if not authenticated then
+            return nil, message or "Adapter authentication failed"
+        end
+    end
+    local path = self:_apiPath("/progress/" .. self:_urlEncode(book_hash) .. "?reader=koreader")
+    return self:startAsyncJSONGet(path, opts)
+end
+
+function APIClient:startAsyncMetadataPull(book_id, book_hash, book_file_id, cursor, limit, item_type, opts)
+    opts = opts or {}
+    if not self.server_url or self.server_url == "" then
+        return nil, "Server URL not configured"
+    end
+    if not self:hasActiveSession() then
+        local authenticated, message = self:testAuth()
+        if not authenticated then return nil, message end
+    end
+    local path, path_error = self:buildMetadataPullPath(
+        book_id,
+        book_hash,
+        book_file_id,
+        cursor,
+        limit,
+        item_type
+    )
+    if not path then
+        return nil, path_error or "Book context is required"
+    end
+    return self:startAsyncJSONGet(path, opts)
+end
+
+--- Poll a background JSON GET.
 --- Returns status, response, HTTP code, details.
-function APIClient:pollAsyncMetadataPull(handle)
+function APIClient:pollAsyncJSONGet(handle)
     if not handle then
         return "failed", "Missing metadata pull handle", nil, { transport_error = true }
     end
@@ -1265,7 +1403,7 @@ function APIClient:pollAsyncMetadataPull(handle)
     local exit_text = readTextFile(handle.exit_code_path)
     if exit_text == nil then
         if os.time() - handle.started_at > handle.timeout + 10 then
-            self:cancelAsyncMetadataPull(handle)
+            self:cancelAsyncJSONGet(handle)
             return "timeout", "Metadata pull timed out", nil, { transport_error = true }
         end
         local response_size = 0
@@ -1311,7 +1449,11 @@ function APIClient:pollAsyncMetadataPull(handle)
         { transport_error = true, exit_code = exit_code }
 end
 
-function APIClient:cancelAsyncMetadataPull(handle)
+function APIClient:pollAsyncMetadataPull(handle)
+    return self:pollAsyncJSONGet(handle)
+end
+
+function APIClient:cancelAsyncJSONGet(handle)
     if not handle then
         return
     end
@@ -1321,6 +1463,10 @@ function APIClient:cancelAsyncMetadataPull(handle)
         ffi.C.system("kill -9 " .. tostring(pid) .. " 2>/dev/null")
     end
     removeAsyncRequestArtifacts(handle)
+end
+
+function APIClient:cancelAsyncMetadataPull(handle)
+    return self:cancelAsyncJSONGet(handle)
 end
 
 --- Check if async download is available (curl or wget + ffi.C.system).
@@ -1349,6 +1495,22 @@ function APIClient:isAsyncDownloadAvailable()
         self:log("info", "GrimmLink: async download available (curl/wget found)")
     end
     return has_tool
+end
+
+--- Check whether this KOReader build can launch the background request script.
+--- Do not probe executables with ffi.C.system here: some Android/LuaJIT builds
+--- return a non-zero wait status for a successful shell probe. The script itself
+--- selects curl, wget, or Android BusyBox and reports exit 127 when none exists.
+function APIClient:isAsyncJSONGetAvailable()
+    if self._async_json_get_available ~= nil then
+        return self._async_json_get_available
+    end
+    if not ffi then
+        self._async_json_get_available = false
+        return false
+    end
+    self._async_json_get_available = true
+    return true
 end
 
 --- Start a background download and return a handle for polling.

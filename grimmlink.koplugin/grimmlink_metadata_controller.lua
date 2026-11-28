@@ -174,6 +174,12 @@ function Grimmlink:buildMetadataDedupeKey(file_hash, item_type, payload)
         return nil
     end
 
+    local remote_key = payload and payload.grimmlink_source == "remote"
+        and safeToString(payload.grimmlink_dedupe_key) or nil
+    if remote_key and remote_key ~= "" then
+        return remote_key
+    end
+
     if item_type == "rating" then
         local normalized_rating = normalizeMetadataRatingPayload(payload)
         if not normalized_rating then
@@ -250,12 +256,24 @@ function Grimmlink:queueMetadataFromContext(context, extracted, reason)
     for _, item in ipairs(items) do
         local dedupe_key = self:buildMetadataDedupeKey(context.file_hash, item.item_type, item.payload)
         if dedupe_key then
-            local is_synced = safeDbBoolCall(self.db, "isMetadataItemSynced", context.file_hash, item.item_type, dedupe_key)
+            local is_synced
+            if item.item_type == "rating" then
+                local rating_key = self:metadataCursorKey(context.file_hash, nil, nil, "last-rating")
+                is_synced = rating_key and safeDbValueCall(self.db, "getPluginSetting", nil, rating_key) == dedupe_key
+            else
+                is_synced = safeDbBoolCall(self.db, "isMetadataItemSynced", context.file_hash, item.item_type, dedupe_key)
+            end
             if is_synced then
                 result.skipped_synced = result.skipped_synced + 1
             else
                 local payload_json = nil
-                local ok_payload, encoded = pcall(json.encode, item.payload)
+                local queued_payload = cloneForMetadata(item.payload)
+                local file_format = context.file_format or context.fileFormat
+                if not file_format and context.file_path and type(self.getBookType) == "function" then
+                    file_format = self:getBookType(context.file_path)
+                end
+                queued_payload.fileFormat = queued_payload.fileFormat or file_format
+                local ok_payload, encoded = pcall(json.encode, queued_payload)
                 if ok_payload and encoded ~= nil then
                     payload_json = encoded
                 end
@@ -449,6 +467,10 @@ function Grimmlink:markMetadataRowSynced(row, server_id)
         server_id = server_id,
     })
     safeDbBoolCall(self.db, "deletePendingMetadataItem", row.id)
+    if row.item_type == "rating" then
+        local rating_key = self:metadataCursorKey(row.file_hash, nil, nil, "last-rating")
+        if rating_key then safeDbBoolCall(self.db, "savePluginSetting", rating_key, row.dedupe_key) end
+    end
 end
 
 function Grimmlink:metadataCursorKey(file_hash, book_id, book_file_id, item_type)
@@ -498,6 +520,7 @@ local function normalizeMetadataCursor(cursor)
     if text:match("^function:") then
         return nil
     end
+    if text:match("^m1%.[A-Za-z0-9_%-]+$") then return text end
     if text:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d%.%d+Z$")
         or text:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$")
         or text:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d%.%d+[+-]%d%d:%d%d$")
@@ -595,9 +618,11 @@ end
 local function firstNonEmpty(...)
     for i = 1, select("#", ...) do
         local value = select(i, ...)
-        local text = safeToString(value)
-        if text and text ~= "" then
-            return text
+        if type(value) == "string" or type(value) == "number" then
+            local text = safeToString(value)
+            if text and text ~= "" and not text:match("^function:%s*0[xX]%x+$") then
+                return text
+            end
         end
     end
     return nil
@@ -786,10 +811,21 @@ function Grimmlink:getMetadataFilePathForIdentity(file_hash, book_id)
             end
         end
     end
-    return current and current.file_path or nil
+    return nil
 end
 
 function Grimmlink:applyPulledRating(doc_settings, item, payload)
+    if payload.reset == true then
+        local summary = type(tryReadSetting) == "function" and tryReadSetting(doc_settings, "summary") or nil
+        summary = type(summary) == "table" and cloneForMetadata(summary) or {}
+        summary.rating = nil
+        if not tryWriteSetting(doc_settings, "summary", summary)
+            or not tryWriteSetting(doc_settings, READING_COMPLETION_RATING_STATE_KEY, nil) then
+            return false, "rating_reset_write_failed"
+        end
+        doc_settings.summary = summary
+        return true, "rating_reset"
+    end
     local rating = normalizeRemoteRatingPayload(payload)
     if not rating then
         return false, "invalid_rating"
@@ -957,10 +993,14 @@ function Grimmlink:buildRemoteAnnotationEntry(item, payload)
 end
 
 function Grimmlink:appendPulledAnnotationLikeItem(doc_settings, item, payload)
-    local annotations = type(tryReadSetting) == "function" and tryReadSetting(doc_settings, "annotations") or nil
+    local active_annotation = self.ui and self.ui.doc_settings == doc_settings and self.ui.annotation or nil
+    local annotations = active_annotation and active_annotation.annotations or nil
+    if type(annotations) ~= "table" then
+        annotations = type(tryReadSetting) == "function" and tryReadSetting(doc_settings, "annotations") or nil
+    end
     if type(annotations) ~= "table" then
         annotations = type(doc_settings.annotations) == "table" and cloneForMetadata(doc_settings.annotations) or {}
-    else
+    elseif not active_annotation then
         annotations = cloneForMetadata(annotations)
     end
     local dedupe_key = remoteItemDedupeKey(item)
@@ -970,6 +1010,9 @@ function Grimmlink:appendPulledAnnotationLikeItem(doc_settings, item, payload)
 
     local entry, status
     local item_type = normalizeRemoteMetadataType(item.type)
+    if (item_type == "bookmark" or item_type == "annotation") and payload.positionConversionError then
+        return false, safeToString(payload.positionConversionError)
+    end
     if item_type == "bookmark" and annotationListHasBookmarkLocation(annotations, payload) then
         return true, "already_at_location"
     end
@@ -980,6 +1023,32 @@ function Grimmlink:appendPulledAnnotationLikeItem(doc_settings, item, payload)
     end
     if type(entry) ~= "table" then
         return false, "invalid_annotation"
+    end
+
+    if item_type == "bookmark" and (entry.page == nil or entry.page == "") then
+        -- KOReader stores reflowable EPUB bookmark locations in `page` as an
+        -- XPointer. `pos0` is the Adapter's preserved native KOReader locator.
+        entry.page = entry.pos0
+    end
+
+    if active_annotation and type(active_annotation.addItem) == "function" then
+        local ok_add, index = pcall(active_annotation.addItem, active_annotation, entry)
+        if not ok_add or not index then
+            return false, "live_annotation_add_failed"
+        end
+        doc_settings.annotations = active_annotation.annotations
+        if type(tryWriteSetting) == "function"
+            and not tryWriteSetting(doc_settings, "annotations", active_annotation.annotations) then
+            pcall(table.remove, active_annotation.annotations, index)
+            return false, "live_annotation_save_failed"
+        end
+        if Event and type(self.ui.handleEvent) == "function" then
+            pcall(self.ui.handleEvent, self.ui, Event:new("AnnotationsModified", {
+                entry,
+                index_modified = index,
+            }))
+        end
+        return true, status
     end
 
     table.insert(annotations, entry)
@@ -1015,6 +1084,46 @@ function Grimmlink:applyPulledMetadataItem(doc_settings, item)
         return self:appendPulledAnnotationLikeItem(doc_settings, item, payload)
     end
     return false, "unsupported_item_type"
+end
+
+function Grimmlink:applyRemoteMetadataDeletion(context, doc_settings, item)
+    local kind = normalizeRemoteMetadataType(item.type)
+    if kind ~= "bookmark" and kind ~= "annotation" then return false, "unsupported_deletion" end
+    local key = remoteItemDedupeKey(item)
+    local active = self.ui and self.ui.doc_settings == doc_settings and self.ui.annotation
+    local annotations = active and self.ui.annotation.annotations or tryReadSetting(doc_settings, "annotations")
+    if type(annotations) ~= "table" then return true, "already_deleted" end
+    local matched = {}
+    for index, entry in ipairs(annotations) do
+        local entry_key = type(entry) == "table" and entry.grimmlink_dedupe_key or nil
+        if not entry_key and type(entry) == "table" and MetadataExtractor and type(MetadataExtractor.extract) == "function" then
+            local ok, extracted = pcall(MetadataExtractor.extract, { doc_settings = doc_settings, annotations = { entry } })
+            if ok and extracted then
+                local values = kind == "bookmark" and extracted.bookmarks or extracted.highlights
+                if type(values) == "table" and values[1] then
+                    entry_key = self:buildMetadataDedupeKey(context.file_hash, kind, values[1])
+                end
+            end
+        end
+        if entry_key == key then matched[#matched + 1] = index end
+    end
+    for i = #matched, 1, -1 do
+        local index = matched[i]
+        if active then
+            local bookmark = self.ui.bookmark
+            if not bookmark or type(bookmark.removeItem) ~= "function" then return false, "live_delete_unavailable" end
+            local ok = pcall(bookmark.removeItem, bookmark, annotations[index], index)
+            if not ok then return false, "live_delete_failed" end
+        else
+            table.remove(annotations, index)
+        end
+    end
+    if #matched == 0 then return true, "already_deleted" end
+    doc_settings.annotations = annotations
+    if type(tryWriteSetting) == "function" and not tryWriteSetting(doc_settings, "annotations", annotations) then
+        return false, "delete_write_failed"
+    end
+    return true, "metadata_deleted"
 end
 
 function Grimmlink:markRemoteMetadataItemApplied(context, item, status)
@@ -1059,6 +1168,7 @@ function Grimmlink:applyPulledMetadataItems(context, items)
         skipped = 0,
         failed = 0,
         changed = false,
+        deferred = 0,
         skipped_reasons = {},
         failed_reasons = {},
         remote_web_pages = {},
@@ -1094,6 +1204,7 @@ function Grimmlink:applyPulledMetadataItems(context, items)
     local applied_page_index = {}
     local skipped_duplicate_page_index = {}
     local failed_page_index = {}
+    local pending_applied = {}
 
     for _, item in ipairs(items) do
         local item_type = normalizeRemoteMetadataType(item and item.type)
@@ -1121,21 +1232,21 @@ function Grimmlink:applyPulledMetadataItems(context, items)
             result.skipped = result.skipped + 1
             addMetadataSkipReason(result, "malformed_payload")
         elseif item_type == "rating" and not self.rating_sync_enabled then
-            self:markRemoteMetadataItemApplied(context, item, "rating_disabled")
+            result.deferred = result.deferred + 1
             result.skipped = result.skipped + 1
             addMetadataSkipReason(result, "rating_disabled")
         elseif item_type == "annotation" and not self.annotations_sync_enabled then
-            self:markRemoteMetadataItemApplied(context, item, "annotation_disabled")
+            result.deferred = result.deferred + 1
             result.skipped = result.skipped + 1
             addMetadataSkipReason(result, "annotation_disabled")
         elseif item_type == "bookmark" and not self.bookmarks_sync_enabled then
-            self:markRemoteMetadataItemApplied(context, item, "bookmark_disabled")
+            result.deferred = result.deferred + 1
             result.skipped = result.skipped + 1
             addMetadataSkipReason(result, "bookmark_disabled")
-        elseif is_pdf_bookmark and not pdf_page then
+        elseif is_pdf_bookmark and not pdf_page and payload.deleted ~= true then
             result.failed = result.failed + 1
             addMetadataFailureReason(result, "invalid_pdf_bookmark_page")
-        elseif is_pdf_bookmark and visible_pdf_source_available and visible_pdf_pages[pdf_page] then
+        elseif payload.deleted ~= true and is_pdf_bookmark and visible_pdf_source_available and visible_pdf_pages[pdf_page] then
             self:markRemoteMetadataItemApplied(context, item, "already_visible_page")
             result.skipped = result.skipped + 1
             addMetadataSkipReason(result, "already_visible_page")
@@ -1144,7 +1255,7 @@ function Grimmlink:applyPulledMetadataItems(context, items)
             self:markRemoteMetadataItemApplied(context, item, "skipped_same_device")
             result.skipped = result.skipped + 1
             addMetadataSkipReason(result, "same_device")
-        elseif not repair_missing_web_bookmark
+        elseif payload.deleted ~= true and not repair_missing_web_bookmark
             and safeDbBoolCall(self.db, "isRemoteMetadataItemApplied", context.file_hash, item_type, dedupe_key) then
             result.skipped = result.skipped + 1
             addMetadataSkipReason(result, "already_applied")
@@ -1166,7 +1277,9 @@ function Grimmlink:applyPulledMetadataItems(context, items)
                 self:logWarn("GrimmLink metadata pull cannot apply:", result.reason)
             else
                 local ok_apply, applied, status
-                if repair_missing_web_bookmark then
+                if payload.deleted == true then
+                    ok_apply, applied, status = pcall(self.applyRemoteMetadataDeletion, self, context, doc_settings, item)
+                elseif repair_missing_web_bookmark then
                     ok_apply, applied, status = pcall(
                         self.applyPulledPdfWebBookmark,
                         self,
@@ -1180,17 +1293,19 @@ function Grimmlink:applyPulledMetadataItems(context, items)
                     ok_apply, applied, status = pcall(self.applyPulledMetadataItem, self, doc_settings, item)
                 end
                 if ok_apply and applied == true then
-                    self:markRemoteMetadataItemApplied(context, item, status or "applied")
                     local normalized_status = safeToString(status)
                     if normalized_status == "already_in_docsettings"
                         or normalized_status == "already_at_location"
+                        or normalized_status == "already_deleted"
                         or normalized_status:find("disabled", 1, true)
                         or normalized_status:find("skipped_", 1, true) then
                         result.skipped = result.skipped + 1
+                        self:markRemoteMetadataItemApplied(context, item, status or "applied")
                         addMetadataSkipReason(result, normalized_status)
                     else
                         result.applied = result.applied + 1
                         result.changed = true
+                        pending_applied[#pending_applied + 1] = { item = item, status = status or "applied" }
                         if is_pdf_bookmark and pdf_page then
                             visible_pdf_pages[pdf_page] = true
                             addUniquePage(result.applied_pages, applied_page_index, pdf_page)
@@ -1209,8 +1324,18 @@ function Grimmlink:applyPulledMetadataItems(context, items)
         end
     end
 
-    if result.changed and type(tryFlushDocSettings) == "function" then
-        tryFlushDocSettings(doc_settings)
+    if result.changed then
+        local saved = type(tryFlushDocSettings) == "function" and tryFlushDocSettings(doc_settings)
+        if saved then
+            for _, pending in ipairs(pending_applied) do
+                self:markRemoteMetadataItemApplied(context, pending.item, pending.status)
+            end
+        else
+            result.failed = result.failed + #pending_applied
+            result.applied = result.applied - #pending_applied
+            result.reason = "doc_settings_save_failed"
+            addMetadataFailureReason(result, result.reason)
+        end
     end
     if doc_settings and should_close and type(tryCloseDocSettings) == "function" then
         tryCloseDocSettings(doc_settings)
@@ -1415,6 +1540,38 @@ function Grimmlink:showMetadataPullCompatibilityProgress()
     end
 end
 
+function Grimmlink:repairImportedNullMarkers(context)
+    if not context or not context.file_path or context.file_path == "" then return true end
+    local doc_settings, should_close = self:loadWritableDocSettings(context.file_path)
+    if type(doc_settings) ~= "table" then return true end
+    local active = self.ui and self.ui.doc_settings == doc_settings and self.ui.annotation
+    local annotations = active and self.ui.annotation.annotations or tryReadSetting(doc_settings, "annotations")
+    local changes = {}
+    if type(annotations) == "table" then
+        for _, entry in ipairs(annotations) do
+            if type(entry) == "table" and entry.grimmlink_source == "remote" then
+                for _, field in ipairs({ "note", "notes", "chapter", "text", "title", "datetime" }) do
+                    local value = entry[field]
+                    if type(value) == "string" and value:match("^function:%s*0[xX]%x+$") then
+                        changes[#changes + 1] = { entry = entry, field = field, value = value }
+                        entry[field] = field == "datetime" and os.date("%Y-%m-%d %H:%M:%S") or nil
+                    end
+                end
+            end
+        end
+    end
+    local saved = true
+    if #changes > 0 then
+        saved = tryWriteSetting(doc_settings, "annotations", annotations) and tryFlushDocSettings(doc_settings)
+        if not saved then
+            for _, change in ipairs(changes) do change.entry[change.field] = change.value end
+            tryWriteSetting(doc_settings, "annotations", annotations)
+        end
+    end
+    if should_close and type(tryCloseDocSettings) == "function" then tryCloseDocSettings(doc_settings) end
+    return saved
+end
+
 function Grimmlink:processMetadataPullResponse(context, pull, code, silent, item_type)
     local result = newMetadataPullResult()
     if type(pull) ~= "table" then
@@ -1442,12 +1599,18 @@ function Grimmlink:processMetadataPullResponse(context, pull, code, silent, item
         return result
     end
 
+    if not self:repairImportedNullMarkers(context) then
+        result.failed = 1
+        result.reason = "doc_settings_save_failed"
+        return result
+    end
     local items = pull.items
     result.pulled = #items
     local apply_result = self:applyPulledMetadataItems(context, items)
     result.applied = apply_result.applied or 0
     result.skipped = apply_result.skipped or 0
     result.failed = apply_result.failed or 0
+    result.deferred = apply_result.deferred or 0
     result.skipped_reasons = apply_result.skipped_reasons or {}
     result.failed_reasons = apply_result.failed_reasons or {}
     result.remote_web_pages = apply_result.remote_web_pages or {}
@@ -1459,7 +1622,7 @@ function Grimmlink:processMetadataPullResponse(context, pull, code, silent, item
     result.reason = apply_result.reason
     self._last_metadata_pull_result = result
 
-    if result.failed == 0 and pull.nextCursor ~= nil and pull.nextCursor ~= "" then
+    if result.failed == 0 and result.deferred == 0 and pull.nextCursor ~= nil and pull.nextCursor ~= "" then
         result.cursor_saved = self:saveMetadataCursor(
             context.file_hash,
             context.book_id,
@@ -1845,13 +2008,13 @@ function Grimmlink:startRemoteMetadataPullAsync(context, limit, item_type, silen
         pending_result.reason = "compatibility_fallback"
         self._metadata_pull_running = true
         self._metadata_pull_handle = nil
-        self:showMetadataPullCompatibilityProgress()
+        if not silent then self:showMetadataPullCompatibilityProgress() end
         UIManager:scheduleIn(0.1, function()
             local pull_ok, pull_result = pcall(
                 self.pullRemoteMetadataForContext,
                 self,
                 context,
-                false,
+                silent,
                 limit,
                 item_type
             )
@@ -1860,7 +2023,7 @@ function Grimmlink:startRemoteMetadataPullAsync(context, limit, item_type, silen
             self:closeMetadataPullProgress()
             if not pull_ok then
                 self:logWarn("GrimmLink compatibility metadata pull failed:", safeToString(pull_result))
-                self:showMessage(_("Remote metadata pull failed safely. Please try again."), 5)
+                if not silent then self:showMessage(_("Remote metadata pull failed safely. Please try again."), 5) end
             end
         end)
         return pending_result
@@ -1935,13 +2098,7 @@ function Grimmlink:startRemoteMetadataPullAsync(context, limit, item_type, silen
         local failure_reason = start_ok and start_error or handle
         local failure_text = safeToString(failure_reason) or ""
         self:logWarn("GrimmLink background metadata pull could not start:", failure_text)
-        if not silent then
-            return startCompatibilityFallback()
-        end
-        pending_result.pending = false
-        pending_result.failed = 1
-        pending_result.reason = "background_start_failed"
-        return pending_result
+        return startCompatibilityFallback()
     end
 
     self._metadata_pull_running = true
@@ -1993,6 +2150,11 @@ function Grimmlink:startRemoteMetadataPullAsync(context, limit, item_type, silen
             return
         end
         if status ~= "done" then
+            if type(details) == "table" and details.transport_error then
+                finish()
+                startCompatibilityFallback()
+                return
+            end
             failSafely(response, code, status)
             return
         end
@@ -2157,6 +2319,7 @@ function Grimmlink:syncPendingMetadata(silent, limit)
                             rows = {},
                             item_by_dedupe = {},
                             rating = nil,
+                            older_ratings = {},
                             annotations = {},
                             bookmarks = {},
                         }
@@ -2167,6 +2330,10 @@ function Grimmlink:syncPendingMetadata(silent, limit)
                     group.item_by_dedupe[row.dedupe_key] = row
 
                     if row.item_type == "rating" then
+                        if group.rating_row then
+                            group.older_ratings[#group.older_ratings + 1] = group.rating_row
+                        end
+                        group.rating_row = row
                         group.rating = self:buildMetadataRatingPayload(row, payload)
                     elseif row.item_type == "annotation" then
                         group.annotations[#group.annotations + 1] = self:buildMetadataAnnotationPayload(row, payload)
@@ -2188,9 +2355,15 @@ function Grimmlink:syncPendingMetadata(silent, limit)
             return
         end
         processed_ids[row.id] = true
-        local status = tostring(item_result.status or "")
-        if status == "synced" or status == "duplicate" or status == "updated" then
-            self:markMetadataRowSynced(row, item_result.serverId)
+        local status = tostring(item_result.status or ""):lower()
+        if status == "success" or status == "synced" or status == "duplicate" or status == "updated" or status == "created" then
+            self:markMetadataRowSynced(row, item_result.serverId or item_result.id)
+            if fallback_item_type == "rating" then
+                for _, older in ipairs(group.older_ratings) do
+                    processed_ids[older.id] = true
+                    safeDbBoolCall(self.db, "deletePendingMetadataItem", older.id)
+                end
+            end
             synced = synced + 1
             return
         end
@@ -2231,7 +2404,7 @@ function Grimmlink:syncPendingMetadata(silent, limit)
             else
                 local processed_ids = {}
                 local failed_before_group = failed
-                local results = response.results or (type(response.push) == "table" and response.push.results) or {}
+                local results = (type(response.push) == "table" and response.push.results) or response.results or {}
                 if type(results.rating) == "table" then
                     handleResult(group, results.rating, "rating", processed_ids)
                 end
@@ -2271,12 +2444,9 @@ function Grimmlink:syncPendingMetadata(silent, limit)
                         self:saveMetadataCursor(group.book_hash, group.book_id, group.book_file_id, pull.nextCursor)
                     else
                         local apply_result = self:applyPulledMetadataItems(context, pull_items)
-                        if (apply_result.failed or 0) == 0 then
+                        if (apply_result.failed or 0) == 0 and (apply_result.deferred or 0) == 0 then
                             self:saveMetadataCursor(group.book_hash, group.book_id, group.book_file_id, pull.nextCursor)
-                        elseif apply_result.reason == "missing_file_path" or apply_result.reason == "doc_settings_unavailable" then
-                            self:mergePulledMetadataItems(group.book_hash, group.book_id, pull_items)
-                            self:saveMetadataCursor(group.book_hash, group.book_id, group.book_file_id, pull.nextCursor)
-                        else
+                        elseif (apply_result.failed or 0) > 0 then
                             failed = failed + (apply_result.failed or 0)
                         end
                     end

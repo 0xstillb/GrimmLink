@@ -1375,7 +1375,7 @@ function Database:isRemoteMetadataItemApplied(file_hash, item_type, dedupe_key)
     if not file_hash or not item_type or not dedupe_key then
         return false
     end
-    local sql = "SELECT 1 FROM applied_remote_metadata_items WHERE file_hash = ? AND item_type = ? AND dedupe_key = ?"
+    local sql = "SELECT 1 FROM applied_remote_metadata_items WHERE file_hash = ? AND item_type = ? AND dedupe_key = ? AND COALESCE(status, '') NOT IN ('metadata_deleted', 'already_deleted')"
     local stmt = self.conn and self.conn:prepare(sql)
     if not stmt then
         self:_migrateMetadataSyncTables()

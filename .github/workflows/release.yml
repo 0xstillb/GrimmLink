@@ -44,40 +44,18 @@ jobs:
           chmod +x generate-version.sh
           ./generate-version.sh
 
-      - name: Sync generated version files to main
+      - name: Update README version metadata
+        env:
+          VERSION: ${{ steps.release_meta.outputs.version }}
+          TAG_COMMIT_SHORT: ${{ steps.release_meta.outputs.tag_commit_short }}
+          BUILD_DATE: ${{ steps.release_meta.outputs.build_date }}
         run: |
-          TAG_COMMIT="${{ steps.release_meta.outputs.tag_commit }}"
-          VERSION="${{ steps.release_meta.outputs.version }}"
-
-          git fetch origin main
-          MAIN_COMMIT=$(git rev-parse origin/main)
-          if [ "$MAIN_COMMIT" != "$TAG_COMMIT" ]; then
-            echo "Skip syncing version files: origin/main ($MAIN_COMMIT) is not tag commit ($TAG_COMMIT)."
-            exit 0
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -B main origin/main
-
-          chmod +x generate-version.sh
-          VERSION_OVERRIDE="$VERSION" \
-          VERSION_TYPE_OVERRIDE="release" \
-          GIT_COMMIT_OVERRIDE="${{ steps.release_meta.outputs.tag_commit_short }}" \
-          BUILD_DATE_OVERRIDE="${{ steps.release_meta.outputs.build_date }}" \
-            ./generate-version.sh
-
-          if git diff --quiet -- grimmlink.koplugin/plugin_version.lua grimmlink.koplugin/_meta.lua; then
-            echo "Version files already in sync on main."
-            exit 0
-          fi
-
-          git add grimmlink.koplugin/plugin_version.lua grimmlink.koplugin/_meta.lua
-          git commit -m "chore(release): sync generated version files for ${VERSION}"
-
-          if ! git push origin HEAD:main; then
-            echo "Warning: unable to push generated version files to main."
-          fi
+          sed -i \
+            -e "s|/badge/version-[^-]*-|/badge/version-${VERSION}-|" \
+            -e "s|^Version: .*|Version: ${VERSION}|" \
+            -e "s|^Type: .*|Type: release|" \
+            -e "s|^Commit: .*|Commit: ${TAG_COMMIT_SHORT}|" \
+            -e "s|^Build: .*|Build: ${BUILD_DATE}|" README.md
 
       - name: Compile gettext translations
         run: |
@@ -96,9 +74,9 @@ jobs:
         id: assets
         run: |
           VERSION=${{ steps.release_meta.outputs.version }}
-          echo "asset_version=$VERSION" >> $GITHUB_OUTPUT
+          echo "asset_version=${VERSION#v}" >> $GITHUB_OUTPUT
           zip -r grimmlink.koplugin.zip grimmlink.koplugin/
-          cp grimmlink.koplugin.zip "grimmlink-${VERSION}.zip"
+          cp grimmlink.koplugin.zip "grimmlink.koplugin-${VERSION#v}.zip"
 
       - name: Extract and prepare changelog
         id: changelog
@@ -133,12 +111,32 @@ jobs:
         with:
           files: |
             grimmlink.koplugin.zip
-            grimmlink-${{ steps.assets.outputs.asset_version }}.zip
+            grimmlink.koplugin-${{ steps.assets.outputs.asset_version }}.zip
             CHANGELOG.md
           body: ${{ steps.changelog.outputs.changelog }}
           draft: false
           make_latest: true
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sync release metadata to Main
+        env:
+          TAG_COMMIT: ${{ steps.release_meta.outputs.tag_commit }}
+          VERSION: ${{ steps.release_meta.outputs.version }}
+        run: |
+          git fetch origin Main
+          if [ "$(git rev-parse FETCH_HEAD)" != "$TAG_COMMIT" ]; then
+            echo "Main no longer points to $TAG_COMMIT. Skipping the version sync."
+            exit 0
+          fi
+
+          git add README.md grimmlink.koplugin/plugin_version.lua grimmlink.koplugin/_meta.lua
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(release): sync version metadata for ${VERSION}"
+          git push origin HEAD:refs/heads/Main

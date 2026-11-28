@@ -91,7 +91,8 @@ local function newDb()
 
     function db:isRemoteMetadataItemApplied(file_hash, item_type, dedupe_key)
         local key = table.concat({ file_hash or "", item_type or "", dedupe_key or "" }, "|")
-        return self.applied_remote_metadata_items[key] ~= nil
+        local item = self.applied_remote_metadata_items[key]
+        return item ~= nil and item.status ~= "metadata_deleted" and item.status ~= "already_deleted"
     end
 
     function db:markRemoteMetadataItemApplied(item)
@@ -559,8 +560,8 @@ local function newApi()
         return self.next_book.success, self.next_book.response, self.next_book.code
     end
 
-    function api:getProgress(hash)
-        self.calls[#self.calls + 1] = { name = "getProgress", hash = hash }
+    function api:getProgress(hash, timeout)
+        self.calls[#self.calls + 1] = { name = "getProgress", hash = hash, timeout = timeout }
         return self.next_progress.success, self.next_progress.response, self.next_progress.code
     end
 
@@ -1005,6 +1006,7 @@ describe("GrimmLink helper methods", function()
 
     it("presents a native prompt before jumping to a newer remote position", function()
         local plugin = newPlugin()
+        plugin.current_session = { file_hash = "hash-3", file_path = "/books/demo.epub" }
         local jumped_location = nil
         plugin.jumpToLocation = function(_, location)
             jumped_location = location
@@ -1028,11 +1030,25 @@ describe("GrimmLink helper methods", function()
 
         plugin:maybePullRemoteProgress("hash-3", "/books/demo.epub", 99, nil, true)
         assert.are.equal("getProgress", plugin.api.calls[1].name)
+        assert.is_true(plugin.api.calls[1].timeout >= 10)
         local dialog = UIManager.getLastShown()
         assert.is_not_nil(dialog)
         assert.is_true(tostring(dialog.title):find("Local:") ~= nil)
         dialog.buttons[1][2].callback()
         assert.are.equal("/remote", jumped_location)
+    end)
+
+    it("does not show a progress dialog when the positions match", function()
+        local plugin = newPlugin()
+        plugin.current_session = { file_hash = "hash-same", file_path = "/books/demo.epub" }
+        plugin.api.next_progress = { success = true, code = 200, response = {
+            progress = "/4", location = "/4", percentage = 4,
+            currentPage = 4, totalPages = 100, timestamp = 500,
+        } }
+        UIManager.reset()
+        plugin:maybePullRemoteProgress("hash-same", "/books/demo.epub", 99, nil, true)
+        assert.are.equal("getProgress", plugin.api.calls[1].name)
+        assert.is_nil(UIManager.getLastShown())
     end)
 
     it("replaces an existing remote progress prompt instead of stacking dialogs", function()
@@ -2030,6 +2046,116 @@ describe("GrimmLink helper methods", function()
         assert.is_true(dialog.text:find("Server unreachable", 1, true) ~= nil)
     end)
 
+    it("repairs earlier null markers only on imported bookmarks even on an empty pull", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local imported = { page = 251, grimmlink_source = "remote", note = "function: 0x789effb2d218", chapter = "function: 0x789effb2d218", datetime = "function: 0x789effb2d218" }
+        local user_item = { page = 252, note = "function: 0x789effb2d218", datetime = "2026-01-01 00:00:00" }
+        plugin.ui.doc_settings = newDocSettings({ annotations = { imported, user_item } })
+        plugin.ui.annotation = { annotations = plugin.ui.doc_settings._store.annotations }
+        local result = plugin:processMetadataPullResponse({ file_path = "/books/demo.epub", file_hash = "hash-repair", book_id = 70 }, { ok = true, items = {} }, 200, true)
+        assert.are.equal(0, result.failed)
+        assert.is_nil(imported.note)
+        assert.is_nil(imported.chapter)
+        assert.is_truthy(imported.datetime:match("^%d%d%d%d%-%d%d%-%d%d"))
+        assert.are.equal("function: 0x789effb2d218", user_item.note)
+    end)
+
+    it("does not display JSON null functions as bookmark text or notes", function()
+        local plugin = newPlugin()
+        local json_null = function() end
+        local entry = plugin:buildRemoteBookmarkEntry({ id = "remote", type = "bookmark", dedupeKey = "b-null" },
+            { title = "Page 251", notes = json_null, chapter = json_null, page = 251 }, false)
+        assert.are.equal("Page 251", entry.title)
+        assert.is_nil(entry.notes)
+        assert.is_nil(entry.chapter)
+    end)
+
+    it("reuses the Adapter identity when queueing an imported bookmark for an edit", function()
+        local plugin = newPlugin()
+        local key = plugin:buildMetadataDedupeKey("hash-bookmark", "bookmark", {
+            datetime = "2026-11-12 20:00:00",
+            page = 251,
+            grimmlink_source = "remote",
+            grimmlink_dedupe_key = "bookmark:25:812",
+        })
+        assert.are.equal("bookmark:25:812", key)
+    end)
+
+    it("adds a pulled EPUB bookmark to the open reader annotation list immediately", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local annotations = {}
+        local doc_settings = newDocSettings({ annotations = annotations })
+        local added = 0
+        plugin.ui.doc_settings = doc_settings
+        plugin.ui.annotation = {
+            annotations = annotations,
+            addItem = function(self, entry)
+                self.annotations[#self.annotations + 1] = entry
+                added = added + 1
+                return #self.annotations
+            end,
+        }
+        plugin.ui.handleEvent = function() end
+        local context = { file_path = "/books/demo.epub", file_hash = "hash-epub-live", book_id = 70, file_format = "EPUB" }
+
+        local result = plugin:processMetadataPullResponse(context, {
+            ok = true,
+            nextCursor = "2026-06-05T00:05:00Z",
+            items = {{
+                type = "bookmark",
+                dedupeKey = "epub-bookmark-live",
+                payload = { title = "Remote EPUB bookmark", location = { pos0 = "/body/chapter/3" } },
+            }},
+        }, 200, true, "bookmark")
+
+        assert.are.equal(1, result.applied)
+        assert.are.equal(1, added)
+        assert.are.equal(1, #plugin.ui.annotation.annotations)
+        assert.are.equal("/body/chapter/3", plugin.ui.annotation.annotations[1].page)
+        assert.are.equal(plugin.ui.annotation.annotations, doc_settings._store.annotations)
+        assert.is_true(doc_settings.flushed)
+    end)
+
+    it("does not consume an EPUB bookmark cursor when the Adapter cannot convert its CFI", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local doc_settings = newDocSettings({ annotations = {} })
+        plugin.ui.doc_settings = doc_settings
+        local context = { file_path = "/books/demo.epub", file_hash = "hash-epub-cfi-failed", book_id = 70 }
+
+        local result = plugin:processMetadataPullResponse(context, {
+            ok = true,
+            nextCursor = "2026-06-05T00:06:00Z",
+            items = {{
+                type = "bookmark",
+                dedupeKey = "epub-bookmark-cfi-failed",
+                payload = {
+                    page = 27,
+                    cfi = "epubcfi(/6/8!/4/2:3)",
+                    positionConversionError = "epub_cfi_to_xpointer_failed",
+                },
+            }},
+        }, 200, true, "bookmark")
+
+        assert.are.equal(1, result.failed)
+        assert.are.equal(1, result.failed_reasons.epub_cfi_to_xpointer_failed)
+        assert.is_false(result.cursor_saved)
+        assert.are.equal(0, #doc_settings._store.annotations)
+    end)
+
+    it("falls back silently when an automatic background metadata request fails", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        plugin.ui.document.currentHash = "hash-auto-fallback"
+        plugin.api.next_async_metadata_polls = {{ status = "failed", response = "background tools missing", details = { transport_error = true } }}
+        UIManager.reset()
+        plugin:syncPendingMetadata(true)
+        local pulls = 0
+        for _, call in ipairs(plugin.api.calls) do
+            if call.name == "pullMetadata" then pulls = pulls + 1 end
+        end
+        assert.are.equal(1, pulls)
+        assert.are.equal(0, #UIManager.getShownTexts())
+    end)
+
     it("uses a silent background pull when pending metadata is empty", function()
         local plugin = newPlugin({ metadata_sync_enabled = true })
         plugin.ui.document.currentHash = "hash-auto-background"
@@ -2339,7 +2465,120 @@ describe("GrimmLink helper methods", function()
         assert.are.equal(1, #plugin.ui.doc_settings._store.annotations)
     end)
 
-    it("counts disabled metadata types as safely skipped", function()
+    it("does not use the open book path for a different unmapped book", function()
+        local plugin = newPlugin()
+        plugin.getMetadataExtractionContext = function() return { file_hash = "open-hash", book_id = 1, file_path = "/books/open.epub" } end
+        assert.is_nil(plugin:getMetadataFilePathForIdentity("other-hash", 2))
+    end)
+
+    it("does not acknowledge pulled metadata if saving the book settings fails", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local doc = newDocSettings({ annotations = {} })
+        doc.flush = function() error("storage unavailable") end
+        plugin.ui.doc_settings = doc
+        local context = { file_path = "/books/demo.epub", file_hash = "hash-flush", book_id = 70 }
+        local result = plugin:processMetadataPullResponse(context, { ok = true, nextCursor = "2026-06-05T00:04:00Z", items = {{
+            type = "bookmark", dedupeKey = "bookmark-flush", payload = { page = 9 }
+        }} }, 200, true)
+        assert.is_true(result.failed > 0)
+        assert.is_false(result.cursor_saved)
+        assert.is_false(plugin.db:isRemoteMetadataItemApplied("hash-flush", "bookmark", "bookmark-flush"))
+    end)
+
+    it("clears the local rating and exact rating state when Grimmory resets it", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        plugin.ui.doc_settings = newDocSettings({ summary = { rating = 4 }, grimmlink_rating_state = { value = 7, scale = 10, summary_rating = 4 } })
+        local result = plugin:processMetadataPullResponse({ file_path = "/books/demo.epub", file_hash = "hash-reset", book_id = 70 }, {
+            ok = true, nextCursor = "2026-06-05T00:04:00Z", items = {{
+                type = "rating", dedupeKey = "rating-reset", payload = { value = 0, scale = 10, reset = true }
+            }}
+        }, 200, true)
+        assert.are.equal(0, result.failed)
+        assert.is_nil(plugin.ui.doc_settings._store.summary.rating)
+        assert.is_nil(plugin.ui.doc_settings._store.grimmlink_rating_state)
+    end)
+
+    it("removes the matching remote bookmark without touching unrelated entries", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        plugin.ui.doc_settings = newDocSettings({ annotations = {
+            { page = "2", grimmlink_dedupe_key = "deleted-bookmark", grimmlink_remote_type = "bookmark" },
+            { page = "3", grimmlink_dedupe_key = "other-bookmark", grimmlink_remote_type = "bookmark" },
+        } })
+        local result = plugin:processMetadataPullResponse({ file_path = "/books/demo.epub", file_hash = "hash-delete", book_id = 70 }, {
+            ok = true, nextCursor = "2026-06-05T00:04:00Z", items = {{
+                type = "bookmark", dedupeKey = "deleted-bookmark", payload = { deleted = true }
+            }}
+        }, 200, true)
+        assert.are.equal(0, result.failed)
+        assert.is_true(result.cursor_saved)
+        assert.are.equal(1, #plugin.ui.doc_settings._store.annotations)
+        assert.are.equal("other-bookmark", plugin.ui.doc_settings._store.annotations[1].grimmlink_dedupe_key)
+    end)
+
+    it("removes an open book's matching local bookmark through KOReader and tolerates a retry", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local local_item = { page = "7", datetime = "2026-06-01T00:00:00Z" }
+        local items = { local_item, { page = "8", datetime = "2026-06-01T00:00:00Z" } }
+        plugin.ui.doc_settings = newDocSettings({ annotations = items })
+        plugin.ui.annotation = { annotations = items }
+        local removed = 0
+        plugin.ui.bookmark = { removeItem = function(_, entry, index)
+            assert.are.equal(local_item, entry)
+            table.remove(items, index)
+            removed = removed + 1
+        end }
+        local key = plugin:buildMetadataDedupeKey("hash-live", "bookmark", local_item)
+        local context = { file_path = "/books/demo.epub", file_hash = "hash-live", book_id = 70 }
+        local pull = { ok = true, nextCursor = "2026-06-05T00:04:00Z", items = {
+            { type = "bookmark", dedupeKey = key, payload = { deleted = true } }
+        } }
+        local result = plugin:processMetadataPullResponse(context, pull, 200, true)
+        assert.are.equal(0, result.failed)
+        assert.are.equal(1, removed)
+        assert.are.equal("8", items[1].page)
+        local retry = plugin:processMetadataPullResponse(context, pull, 200, true)
+        assert.are.equal(0, retry.failed)
+        assert.are.equal(1, removed)
+    end)
+
+    it("removes an annotation by its remote identity without removing other notes", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        plugin.ui.doc_settings = newDocSettings({ annotations = {
+            { pos0 = "a", pos1 = "b", grimmlink_dedupe_key = "note-a", grimmlink_remote_type = "annotation" },
+            { pos0 = "c", pos1 = "d", grimmlink_dedupe_key = "note-b", grimmlink_remote_type = "annotation" },
+        } })
+        local result = plugin:processMetadataPullResponse({ file_path = "/books/demo.epub", file_hash = "hash-notes", book_id = 70 }, {
+            ok = true, nextCursor = "2026-06-05T00:04:00Z", items = {
+                { type = "annotation", dedupeKey = "note-a", payload = { deleted = true } }
+            }
+        }, 200, true)
+        assert.are.equal(0, result.failed)
+        assert.are.equal("note-b", plugin.ui.doc_settings._store.annotations[1].grimmlink_dedupe_key)
+        assert.are.equal(1, #plugin.ui.doc_settings._store.annotations)
+    end)
+
+    it("applies a bookmark again when the same remote identity is recreated after deletion", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        plugin.ui.doc_settings = newDocSettings({ annotations = {
+            { page = "7", grimmlink_dedupe_key = "recreated-bookmark", grimmlink_remote_type = "bookmark" },
+        } })
+        local context = { file_path = "/books/demo.epub", file_hash = "hash-recreate", book_id = 70 }
+        local deleted = { type = "bookmark", dedupeKey = "recreated-bookmark", payload = { deleted = true } }
+        assert.are.equal(0, plugin:applyPulledMetadataItems(context, { deleted }).failed)
+        local recreated = { type = "bookmark", dedupeKey = "recreated-bookmark", payload = { page = 7 } }
+        local result = plugin:applyPulledMetadataItems(context, { recreated })
+        assert.are.equal(1, result.applied)
+        assert.are.equal(1, #plugin.ui.doc_settings._store.annotations)
+    end)
+
+    it("preserves Adapter pagination cursors for the next metadata pull", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local cursor = "m1.eyJ2IjoxfQ"
+        assert.is_true(plugin:saveMetadataCursor("hash-page", 70, nil, cursor))
+        assert.are.equal(cursor, plugin:getMetadataCursor("hash-page", 70, nil))
+    end)
+
+    it("keeps disabled metadata available for a later pull after re-enabling it", function()
         local plugin = newPlugin({
             metadata_sync_enabled = true,
             annotations_sync_enabled = false,
@@ -2371,7 +2610,10 @@ describe("GrimmLink helper methods", function()
         assert.are.equal(1, result.skipped)
         assert.are.equal(0, result.failed)
         assert.are.equal(1, result.skipped_reasons.annotation_disabled)
-        assert.is_true(result.cursor_saved)
+        assert.is_false(result.cursor_saved)
+        plugin.annotations_sync_enabled = true
+        local second = plugin:pullRemoteMetadataForContext({ file_path = "/books/demo.epub", file_hash = "hash-disabled", book_id = 70 }, true, 100, "annotation")
+        assert.are.equal(1, second.applied)
     end)
 
     local metadata_pull_error_cases = {
@@ -2434,6 +2676,97 @@ describe("GrimmLink helper methods", function()
         assert.are.equal(0, result.pulled)
         local dialog = UIManager.getLastShown()
         assert.is_true(dialog.text:find("No remote metadata for this book", 1, true) ~= nil)
+    end)
+
+    it("queues a rating again when the user returns to a previously used score", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local context = { file_hash = "hash-rating-change", file_path = "/books/demo.epub", book_id = 70 }
+        local first = { file_hash = context.file_hash, item_type = "rating", dedupe_key = "hash-rating-change:rating:7" }
+        local second = { file_hash = context.file_hash, item_type = "rating", dedupe_key = "hash-rating-change:rating:8" }
+        plugin:markMetadataRowSynced(first)
+        plugin:markMetadataRowSynced(second)
+        local result = plugin:queueMetadataFromContext(context, { rating = { raw = 4, value = 7, scale = 10, normalized = 7 } }, "test")
+        assert.are.equal(1, result.queued)
+    end)
+
+    it("sends only the newest queued rating and clears older ratings after success", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        plugin.db.pending_metadata_items = {
+            { id = 1, file_hash = "hash-ratings", book_id = 70, item_type = "rating", dedupe_key = "old-rating", payload_json = json.encode({ rating = 4, ratingScale = 10 }) },
+            { id = 2, file_hash = "hash-ratings", book_id = 70, item_type = "rating", dedupe_key = "new-rating", payload_json = json.encode({ rating = 8, ratingScale = 10 }) },
+        }
+        plugin.api.next_metadata_batch = { success = true, code = 200, response = {
+            push = { results = { rating = { dedupeKey = "new-rating", status = "synced" } } },
+            pull = { ok = true, items = {} },
+        } }
+        local synced, failed = plugin:syncPendingMetadata(true)
+        assert.are.equal(0, failed)
+        assert.are.equal(0, #plugin.db.pending_metadata_items)
+        local call = plugin.api.calls[#plugin.api.calls]
+        assert.are.equal(8, call.payload.rating.value)
+        assert.is_true(synced >= 1)
+    end)
+
+    it("retains the PDF format when queueing bookmarks for metadata sync", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local queued = plugin:queueMetadataFromContext({ file_path = "/books/demo.pdf", file_hash = "hash-pdf", book_id = 70 },
+            { bookmarks = {{ page = 7, datetime = "2026-06-01T00:00:00Z" }} }, "test")
+        assert.are.equal(1, queued.queued)
+        local payload = json.decode(plugin.db.pending_metadata_items[1].payload_json)
+        assert.are.equal("PDF", payload.fileFormat)
+    end)
+
+    it("acknowledges rating, annotation and bookmark results from one Adapter batch", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        plugin.db.pending_metadata_items = {
+            { id = 1, file_hash = "hash-batch", book_id = 70, item_type = "rating", dedupe_key = "rating-batch", payload_json = json.encode({ rating = 7, ratingScale = 10 }) },
+            { id = 2, file_hash = "hash-batch", book_id = 70, item_type = "annotation", dedupe_key = "annotation-batch", payload_json = json.encode({ text = "highlight", pos0 = "xp-a", pos1 = "xp-b" }) },
+            { id = 3, file_hash = "hash-batch", book_id = 70, item_type = "bookmark", dedupe_key = "bookmark-batch", payload_json = json.encode({ page = 8 }) },
+        }
+        plugin.api.next_metadata_batch = { success = true, code = 200, response = { results = {}, push = { results = {
+            rating = { dedupeKey = "rating-batch", status = "SUCCESS", id = "rating-70" },
+            annotations = {{ dedupeKey = "annotation-batch", status = "SUCCESS", id = "ann-1" }},
+            bookmarks = {{ dedupeKey = "bookmark-batch", status = "SUCCESS", id = "bm-2" }},
+        } }, pull = { ok = true, items = {} } } }
+        local synced, failed = plugin:syncPendingMetadata(true)
+        assert.are.equal(3, synced)
+        assert.are.equal(0, failed)
+        assert.are.equal(0, #plugin.db.pending_metadata_items)
+    end)
+
+    it("accepts Adapter batch push results when its top-level results array is empty", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        plugin.db.pending_metadata_items = {{ id = 1, file_hash = "hash-v2", book_id = 70,
+            item_type = "bookmark", dedupe_key = "bookmark-v2",
+            payload_json = json.encode({ page = 2 }), retry_count = 0 }}
+        plugin.api.next_metadata_batch = { success = true, code = 200, response = {
+            results = {}, push = { results = { bookmarks = {{ dedupeKey = "bookmark-v2", status = "synced" }} } },
+            pull = { ok = true, items = {} },
+        } }
+        local synced, failed = plugin:syncPendingMetadata(true)
+        assert.are.equal(1, synced)
+        assert.are.equal(0, failed)
+        assert.are.equal(0, #plugin.db.pending_metadata_items)
+    end)
+
+    it("does not advance the batch pull cursor when local metadata cannot be applied", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        plugin.db.pending_metadata_items = {{ id = 1, file_hash = "hash-unavailable", book_id = 70,
+            book_file_id = 71, item_type = "bookmark", dedupe_key = "local-bookmark",
+            payload_json = json.encode({ page = 2 }), retry_count = 0 }}
+        local cursor_key = plugin:metadataCursorKey("hash-unavailable", 70, 71)
+        plugin.db.settings[cursor_key] = "2026-06-05T00:00:00Z"
+        plugin.api.next_metadata_batch = { success = true, code = 200, response = {
+            results = { bookmarks = {{ dedupeKey = "local-bookmark", status = "synced" }} },
+            pull = { ok = true, nextCursor = "2026-06-05T00:03:00Z", items = {{
+                type = "bookmark", dedupeKey = "remote-bookmark", payload = { page = 4 }
+            }} },
+        } }
+        plugin.applyPulledMetadataItems = function() return { failed = 1, reason = "doc_settings_unavailable" } end
+        local synced, failed = plugin:syncPendingMetadata(true)
+        assert.are.equal(1, synced)
+        assert.are.equal(1, failed)
+        assert.are.equal("2026-06-05T00:00:00Z", plugin.db.settings[cursor_key])
     end)
 
     it("keeps failed metadata rows pending with retry increment", function()
@@ -2928,6 +3261,31 @@ describe("GrimmLink helper methods", function()
         assert.are.equal(1, plugin.api.fallback_timeout)
     end)
 
+    it("allows enough time for first-use auth while testing local and remote URLs", function()
+        for _, source in ipairs({ "local", "remote", "fallback" }) do
+            local plugin = newPlugin()
+            local received_timeout
+            plugin.server_url = "http://192.168.1.100:8085"
+            plugin.active_url = plugin.server_url
+            plugin.active_url_source = source
+            plugin.last_resolved_ssid = "HomeWiFi"
+            plugin.requireReady = function() return true end
+            plugin.isOnline = function() return true end
+            plugin.refreshApiClient = function() return true end
+            plugin.showMessage = function() end
+            plugin.api = {
+                setFallbackUrl = function() end,
+                testAuth = function(_, timeout)
+                    received_timeout = timeout
+                    return true, { accessToken = "adapter-session" }, 200
+                end,
+            }
+
+            assert.is_true(plugin:testConnection(false))
+            assert.are.equal(10, received_timeout)
+        end
+    end)
+
     it("uses URL nickname for target display when configured", function()
         local plugin = newPlugin()
         plugin.local_url_nickname = "My Home API"
@@ -2965,6 +3323,7 @@ describe("GrimmLink helper methods", function()
 
     it("skips immediate onNetworkConnected sync during resume grace window", function()
         local plugin = newPlugin()
+        plugin.startSession = function() end
         local refresh_calls = 0
         local scheduled_calls = 0
         plugin.ensureMainMenuRegistered = function() end
@@ -3044,9 +3403,11 @@ describe("GrimmLink helper methods", function()
             menu_registered = menu_registered + 1
             return true
         end
-        plugin.runAfterUiSettles = function(_, callback)
+        plugin.scheduleOpenDocumentSession = function(_, reason)
             settled_calls = settled_calls + 1
-            callback()
+            assert.are.equal("reader_ready", reason)
+            plugin:startSession()
+            plugin:processDeviceDebugCommandFile(reason)
         end
         plugin.startSession = function()
             start_calls = start_calls + 1
@@ -3061,6 +3422,26 @@ describe("GrimmLink helper methods", function()
         assert.are.equal(1, settled_calls)
         assert.are.equal(1, start_calls)
         assert.are.same({ "reader_ready" }, debug_triggers)
+    end)
+
+    it("retries reader ready when the document arrives later", function()
+        local plugin = newPlugin()
+        local document = plugin.ui.document
+        plugin.ui.document = nil
+        local queue = {}
+        local original = UIManager.scheduleIn
+        UIManager.scheduleIn = function(_, _, callback) queue[#queue + 1] = callback end
+        local started = 0
+        plugin.startSession = function() started = started + 1 end
+        plugin.processDeviceDebugCommandFile = function() end
+        plugin:onReaderReady()
+        assert.are.equal(1, #queue)
+        table.remove(queue, 1)()
+        assert.are.equal(0, started)
+        plugin.ui.document = document
+        table.remove(queue, 1)()
+        UIManager.scheduleIn = original
+        assert.are.equal(1, started)
     end)
 
     it("ends sessions with close and suspend lifecycle reasons", function()
@@ -3155,6 +3536,8 @@ describe("GrimmLink helper methods", function()
         local refresh_calls = 0
         local shelf_silent = nil
         local debug_triggers = {}
+        plugin.scheduleOpenDocumentSession = function() end
+        plugin.startSession = function() end
         plugin.ensureMainMenuRegistered = function() return true end
         plugin.refreshApiClient = function()
             refresh_calls = refresh_calls + 1
@@ -3183,6 +3566,7 @@ describe("GrimmLink helper methods", function()
 
     it("processes device debug commands at the end of init", function()
         local plugin = newPlugin()
+        plugin.scheduleOpenDocumentSession = function() end
         local debug_triggers = {}
         plugin.ensureMainMenuRegistered = function() return true end
         plugin.installSettingsTab = function() end
