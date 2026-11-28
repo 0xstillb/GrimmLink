@@ -635,6 +635,168 @@ describe("GrimmLink API client", function()
         assert.are.equal(501, code)
     end)
 
+    it("uses the session from the first connection test for the second test", function()
+        client.session_token = nil
+        next_http_response = { body = '{"accessToken":"test-token"}', code = 200 }
+        local ok, response, _, details = client:checkConnection(30, 12)
+        assert.is_true(ok, response)
+        assert.are.equal("session_create", details.connection_stage)
+        assert.is_number(details.request_elapsed_ms)
+        assert.are.equal("POST", captured_request.method)
+        assert.are.equal("test-token", client.session_token)
+
+        next_http_response = { body = '{"statuses":["UNREAD","READING","READ","PAUSED","ABANDONED","RE_READING"]}', code = 200 }
+        ok, _, _, details = client:checkConnection(30, 12)
+        assert.is_true(ok)
+        assert.are.equal("session_check", details.connection_stage)
+        assert.are.equal("GET", captured_request.method)
+        assert.are.equal("Bearer test-token", captured_request.headers.Authorization)
+        assert.is_nil(captured_request.headers["x-auth-key"])
+        assert.is_truthy(captured_request.url:find("/books/read-statuses", 1, true))
+        assert.are.equal("test-token", client.session_token)
+    end)
+
+    it("creates a new session only when the existing token is revoked or expires", function()
+        client.session_token = "revoked-session"
+        local calls = {}
+        client._performRequest = function(self, _, method, path, _, _, timeout)
+            calls[#calls + 1] = { method, path, timeout, self.session_token }
+            if method == "GET" then
+                return { success = false, code = 401, response = "Adapter session is invalid or expired." }
+            end
+            return { success = true, code = 200, response = { accessToken = "renewed-session" } }
+        end
+        assert.is_true(client:checkConnection(30, 12))
+        assert.are.same({
+            { "GET", "/api/grimmlink/v2/books/read-statuses", 12, "revoked-session" },
+            { "POST", "/api/grimmlink/v2/auth/session", 30 },
+        }, calls)
+        assert.are.equal("renewed-session", client.session_token)
+        client.session_expires_at = os.time() - 1
+        calls = {}
+        assert.is_true(client:checkConnection(30, 12))
+        assert.are.equal(1, #calls)
+        assert.are.equal("POST", calls[1][1])
+    end)
+
+    it("reports a slow session probe even if the Adapter health endpoint is reachable", function()
+        client.session_token = "existing-session"
+        local calls = {}
+        client._performRequest = function(_, _, method, path, _, _, timeout, without_auth)
+            calls[#calls + 1] = { method, path, timeout, without_auth }
+            if path == "/healthcheck" then
+            return { success = true, code = 200, response = { status = "ok" }, elapsed_ms = 23 }
+            end
+            return { success = false, response = "timeout", transport_error = true, elapsed_ms = 12000 }
+        end
+        local ok, message, code, details = client:checkConnection(30, 12)
+        assert.is_false(ok)
+        assert.are.equal("timeout", message)
+        assert.is_nil(code)
+        assert.is_true(details.adapter_health_ok)
+        assert.are.equal(12000, details.request_elapsed_ms)
+        assert.are.equal(23, details.adapter_health_elapsed_ms)
+        assert.are.equal("session_check", details.connection_stage)
+        assert.are.equal("existing-session", client.session_token)
+        assert.are.same({
+            { "GET", "/api/grimmlink/v2/books/read-statuses", 12 },
+            { "GET", "/healthcheck", 2, true },
+        }, calls)
+    end)
+
+    it("includes the transport error from an unreachable Adapter health endpoint", function()
+        client.session_token = "existing-session"
+        client._performRequest = function(_, _, _, path)
+            if path == "/healthcheck" then
+                return { success = false, response = "connection refused", transport_error = true, elapsed_ms = 2000 }
+            end
+            return { success = false, response = "timeout", transport_error = true, elapsed_ms = 12000 }
+        end
+        local ok, _, _, details = client:checkConnection(30, 12)
+        assert.is_false(ok)
+        assert.is_false(details.adapter_health_ok)
+        assert.are.equal("connection refused", details.adapter_health_error)
+        assert.are.equal(2000, details.adapter_health_elapsed_ms)
+    end)
+
+    it("collects a direct TCP result and proxy state when HTTP probes time out", function()
+        client.session_token = "existing-session"
+        client._performRequest = function(_, _, _, path)
+            if path == "/healthcheck" then
+                return { success = false, response = "timeout", transport_error = true, elapsed_ms = 2000 }
+            end
+            return { success = false, response = "timeout", transport_error = true, elapsed_ms = 12000 }
+        end
+        client._probeDirectTcp = function(_, timeout)
+            assert.are.equal(2, timeout)
+            return { available = true, elapsed_ms = 8 }
+        end
+        local ok, _, _, details = client:checkConnection(30, 12)
+        assert.is_false(ok)
+        assert.is_true(details.direct_tcp_available)
+        assert.are.equal(8, details.direct_tcp_elapsed_ms)
+        assert.is_boolean(details.http_proxy_configured)
+    end)
+
+    it("does not replace an existing token when Grimmory rejects authentication upstream", function()
+        client.session_token = "current-session"
+        next_http_response = { body = '{"detail":"Invalid username or MD5 authentication key."}', code = 401 }
+        local ok, _, code = client:checkConnection(30, 12)
+        assert.is_false(ok)
+        assert.are.equal(401, code)
+        assert.are.equal("GET", captured_request.method)
+        assert.are.equal("current-session", client.session_token)
+    end)
+
+    it("fetches all V2 shelf pages and omits KOReader JSON null values", function()
+        local first_page = {}
+        local json_null = function() end
+        for id = 1, 100 do first_page[id] = { bookId = id } end
+        local paths = {}
+        client.request = function(_, method, path, _, _, timeout)
+            assert.are.equal("GET", method)
+            assert.are.equal(30, timeout)
+            paths[#paths + 1] = path
+            if #paths == 1 then return true, 200, first_page end
+            return true, 200, {
+                { bookId = 100 },
+                { bookId = 101, fileName = json_null, originalFileName = "book.epub",
+                    fileFormat = json_null, bookHash = json_null, seriesName = json_null },
+            }
+        end
+        local ok, books = client:getShelfBooks(3, "regular")
+        assert.is_true(ok)
+        assert.are.same({
+            "/api/grimmlink/v2/shelves/3/items?limit=100&offset=0",
+            "/api/grimmlink/v2/shelves/3/items?limit=100&offset=99",
+        }, paths)
+        assert.are.equal(101, #books)
+        assert.are.equal("book.epub", books[101].fileName)
+        assert.are.equal("EPUB", books[101].fileFormat)
+        assert.is_nil(books[101].bookHash)
+        assert.is_nil(books[101].seriesName)
+    end)
+
+    it("rejects a partial shelf when a later request fails or its boundary shifts", function()
+        local first_page = {}
+        for id = 1, 100 do first_page[id] = { bookId = id } end
+        client.request = function(_, _, path)
+            if path:find("offset=0", 1, true) then return true, 200, first_page end
+            return false, 504, "upstream timeout"
+        end
+        local ok, err, code = client:getShelfBooks(3, "regular")
+        assert.is_false(ok)
+        assert.are.equal("upstream timeout", err)
+        assert.are.equal(504, code)
+        client.request = function(_, _, path)
+            if path:find("offset=0", 1, true) then return true, 200, first_page end
+            return true, 200, { { bookId = 101 } }
+        end
+        ok, err = client:getShelfBooks(3, "regular")
+        assert.is_false(ok)
+        assert.is_truthy(err:find("changed", 1, true))
+    end)
+
     it("resolves a shelf download's current hash by verified book ID", function()
         next_http_response = { body = '{"bookId":12,"bookFileId":34,"bookHash":"verified-hash"}', code = 200 }
         local hash = client:resolveDownloadHash(12)

@@ -989,6 +989,8 @@ function Grimmlink:diagnoseConnectionFailure(url, error_message, http_code, curr
             category = "forbidden"
         elseif http_code == 404 then
             category = "not_found"
+        elseif http_code == 501 and lowered:find("link", 1, true) then
+            category = "account_link_required"
         elseif http_code >= 500 and http_code <= 504 then
             category = (http_code == 502 or http_code == 503 or http_code == 504) and "proxy_unavailable" or "server_error"
         elseif http_code >= 500 then
@@ -1016,20 +1018,24 @@ function Grimmlink:diagnoseConnectionFailure(url, error_message, http_code, curr
         suggestion = _("Configure Local URL and/or Remote URL in GrimmLink Connection settings.")
     elseif category == "url_invalid" then
         suggestion = _("Use URL starting with http:// or https://")
-    elseif category == "timeout" or category == "connection_refused" or category == "host_unreachable" or category == "no_route_to_host" then
+    elseif category == "timeout" then
+        suggestion = _("Open /healthcheck at the Adapter URL on this device. If it responds, check the Adapter's authentication logs.")
+    elseif category == "connection_refused" or category == "host_unreachable" or category == "no_route_to_host" then
         if active_url_source == "local" or active_url_source == "fallback" then
-            suggestion = _("Check that Grimmory is running and this device is on the same network.")
+            suggestion = _("Check that GrimmLink Adapter is running and reachable from this device.")
         else
             suggestion = _("Check remote domain, reverse proxy, VPN, port forwarding, or internet connection.")
         end
     elseif category == "dns_failed" then
         suggestion = _("Remote hostname could not be resolved. Check domain name, DNS, or internet.")
     elseif category == "unauthorized" then
-        suggestion = _("Authentication failed. Check username/password or KOReader auth key.")
+        suggestion = _("Check the KOSync username and plain KOSync password configured in Grimmory.")
+    elseif category == "account_link_required" then
+        suggestion = _("Connect the matching Grimmory account in the Adapter's Metadata setup and try again.")
     elseif category == "forbidden" then
         suggestion = _("Access denied. This account may not have permission.")
     elseif category == "not_found" then
-        suggestion = _("Endpoint not found. Grimmory version may not match GrimmLink.")
+        suggestion = _("Use the base URL of GrimmLink Adapter V2 in Connection settings.")
     elseif category == "server_error" then
         suggestion = _("Grimmory server error. Check server logs.")
     elseif category == "proxy_unavailable" then

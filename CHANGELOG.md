@@ -1,5 +1,14 @@
 # Changelog
 
+# [v3.0.1]
+
+- Reuse the authenticated Adapter session on repeated connection tests. Report whether the session check or sign-in timed out and whether the Adapter health endpoint was reachable.
+- Add per-request and Adapter health response timings to connection diagnostics for investigating device-specific network delays.
+- Probe direct TCP connectivity to the Adapter and report whether KOReader's HTTP proxy is enabled when both authenticated HTTP and health checks time out.
+- Run Test Connection and regular shelf reads in the background. Allow more time for Adapter authentication and show the Adapter's error in the connection result.
+- Load every page of a regular shelf and abort sync when a page fails or the page boundary changes. Handle optional shelf metadata returned as JSON null.
+- Download shelf books on Android using KOReader's built-in HTTP client in a background process, so a slow transfer or missing shell tools leaves the interface responsive.
+
 # [v3.0.0]
 
 ### Upgrade from v2.x

@@ -138,7 +138,7 @@ Adapter V2 currently supports regular shelves. The Magic Shelf menu remains visi
 | Batched pending-removal drain for large shelves | ✅ |
 | SimpleUI bookinfo refresh | ✅ |
 
-Shelf sync is designed to keep Grimmory as the source of truth while making selected books available locally on the device.
+Shelf sync loads every Adapter page in the background and stops before applying changes if a page is missing or its boundary changes. This keeps a slow or incomplete response from freezing KOReader or causing a partial shelf update. Shelf sync is designed to keep Grimmory as the source of truth while making selected books available locally on the device.
 
 ---
 
@@ -307,9 +307,14 @@ Open the GrimmLink settings menu and configure the connection to your GrimmLink 
 | KOSync password | Plain KOSync password configured in Grimmory; the plugin computes its MD5 key. Re-enter it if an older setup stored a digest. |
 | Device name | Display name for this KOReader device |
 
-`Test Connection` allows up to 10 seconds for authentication. The first request
-may also create the Adapter's verified same-user link before it returns a
-session.
+`Test Connection` reuses the current Adapter session for a read-only
+authenticated request. If it has no usable session or the Adapter rejects the
+token as expired, it requests a new session. Both steps run in the background.
+Diagnostics identifies the step that ran and checks `/healthcheck` separately
+when the authenticated request fails without an HTTP response. If both requests
+time out, it also checks direct TCP reachability and reports whether KOReader's
+HTTP proxy is enabled, helping distinguish Adapter delays from device network
+routing problems.
 
 When Auto pull on open is enabled, GrimmLink waits for the document to become
 ready and checks its remote progress by content hash. It shows a choice when the
@@ -336,6 +341,10 @@ do not trigger a dialog. The first authenticated request may take up to 10 secon
 | Separate Magic download directory | Reserved for future Magic Shelf support |
 | Use original filename | Keep server-provided filenames when possible |
 | Two-way shelf delete sync | Experimental / implementation-dependent; do not rely on local-delete → server shelf removal unless verified on device |
+
+GrimmLink fetches all pages of the selected regular shelf in the background
+before planning downloads or applying shelf cleanup. On Android, downloads use
+KOReader's built-in HTTP client in a background process.
 
 ---
 

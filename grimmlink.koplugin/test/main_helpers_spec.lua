@@ -555,6 +555,10 @@ local function newApi()
         return self.next_auth.success, self.next_auth.response, self.next_auth.code
     end
 
+    function api:checkConnection(timeout)
+        return self:testAuth(timeout)
+    end
+
     function api:getBookByHash(hash)
         self.calls[#self.calls + 1] = { name = "getBookByHash", hash = hash }
         return self.next_book.success, self.next_book.response, self.next_book.code
@@ -695,6 +699,7 @@ local function newPlugin(overrides)
         metadata_retry_max = 5,
         db = newDb(),
         api = newApi(),
+        canRunAdapterTask = function() return false end,
         isOnline = function()
             return true
         end,
@@ -3275,15 +3280,59 @@ describe("GrimmLink helper methods", function()
             plugin.showMessage = function() end
             plugin.api = {
                 setFallbackUrl = function() end,
-                testAuth = function(_, timeout)
+                checkConnection = function(_, timeout)
                     received_timeout = timeout
                     return true, { accessToken = "adapter-session" }, 200
                 end,
             }
 
             assert.is_true(plugin:testConnection(false))
-            assert.are.equal(10, received_timeout)
+            assert.are.equal(30, received_timeout)
         end
+    end)
+
+    it("returns from Test Connection before auth and keeps the successful session", function()
+        local plugin = newPlugin({ canRunAdapterTask = Grimmlink.canRunAdapterTask,
+            remote_url = "https://remote.example.com" })
+        local scheduled
+        plugin.runAfterUiSettles = function(_, work) scheduled = work end
+        local auth_runs = 0
+        plugin.api.testAuth = function(client, timeout)
+            assert.are.equal(30, timeout)
+            assert.is_nil(client.fallback_url)
+            assert.are.equal("https://remote.example.com", plugin.api.fallback_url)
+            auth_runs = auth_runs + 1
+            client.session_token = "adapter-token"
+            client.session_expires_at = os.time() + 300
+            return true, { accessToken = client.session_token }, 200
+        end
+
+        assert.is_true(plugin:testConnection(true))
+        assert.are.equal(0, auth_runs)
+        assert.is_true(plugin._connection_test_running)
+        assert.is_false(plugin:testConnection(true))
+        scheduled()
+        assert.are.equal(1, auth_runs)
+        assert.are.equal("adapter-token", plugin.api.session_token)
+        assert.are.equal("success", plugin.last_connection_test_result)
+        assert.is_false(plugin._connection_test_running)
+    end)
+
+    it("shows the Adapter's auth error after a background connection test", function()
+        local plugin = newPlugin({ canRunAdapterTask = Grimmlink.canRunAdapterTask })
+        plugin.api.testAuth = function() return false, "Link this Grimmory account", 501 end
+        assert.is_true(plugin:testConnection(false))
+        assert.are.equal("account_link_required", plugin.last_connection_error_category)
+        assert.is_truthy(UIManager:getLastShown().text:find("Link this Grimmory account", 1, true))
+        assert.is_false(plugin._connection_test_running)
+    end)
+
+    it("leaves the optional remote URL empty when the setup field contains only a scheme", function()
+        local plugin = newPlugin()
+        plugin.markFirstRunSetupCompleted = function() end
+        plugin:saveConnectionSettings(" http://example.com:8085/ ", "reader", "password", "http://", { prompt_test = false })
+        assert.are.equal("http://example.com:8085", plugin.server_url)
+        assert.are.equal("", plugin.remote_url)
     end)
 
     it("uses URL nickname for target display when configured", function()
@@ -4694,5 +4743,77 @@ describe("GrimmLink helper methods", function()
         }, completion_result.async_fallback)
         assert.is_false(plugin._shelf_sync_running)
         assert.are.equal(false, plugin.api._async_available)
+    end)
+
+    it("does not plan downloads or cleanup until a complete background shelf response arrives", function()
+        local plugin = newPlugin({ canRunAdapterTask = Grimmlink.canRunAdapterTask,
+            shelf_sync_enabled = true, sync_regular_shelf_enabled = true, selected_regular_shelf_id = 3,
+            two_way_shelf_delete_sync = true })
+        local scheduled, result
+        local fetched = false
+        plugin.runAfterUiSettles = function(_, work) scheduled = work end
+        plugin.api.getShelfBooks = function(_, id, shelf_type)
+            assert.are.equal(3, id)
+            assert.are.equal("regular", shelf_type)
+            fetched = true
+            return false, "upstream timeout", 504
+        end
+        plugin.shelf_sync = { prepareSyncPlan = function() error("must not plan from a failed fetch") end }
+        plugin:syncShelfNow(true, { on_complete = function(value) result = value end })
+        assert.is_true(plugin._shelf_sync_running)
+        assert.is_false(fetched)
+        assert.is_nil(result)
+        scheduled()
+        assert.is_true(fetched)
+        assert.is_false(plugin._shelf_sync_running)
+        assert.is_truthy(result.errors[1]:find("upstream timeout", 1, true))
+    end)
+
+    it("downloads without shell tools and records the book only after publishing it", function()
+        local path = "./test-native-shelf-download.epub"
+        local stage = path .. ".grimmlink-download"
+        local plugin = newPlugin({ canRunAdapterTask = Grimmlink.canRunAdapterTask,
+            shelf_sync_enabled = true, sync_regular_shelf_enabled = true, selected_regular_shelf_id = 3,
+            two_way_shelf_delete_sync = false, checkDiskSpaceForShelfItem = function() return true end })
+        local item = { book_id = 11, title = "Test book", dest_path = path, book = {} }
+        local recorded = false
+        local result
+        plugin.api.getShelfBooks = function() return true, { { bookId = 11 } }, 200 end
+        plugin.shelf_sync = {
+            resolveDownloadDir = function(_, dir) return dir end,
+            prepareSyncPlan = function(_, opts)
+                assert.are.equal(11, opts.preloaded_remote_books[1].bookId)
+                return {
+                    result = { synced = 0, skipped = 0, failed = 0, deleted = 0, errors = {} },
+                    download_queue = { item },
+                    cleanup = { shelf_id = 3, sync_start = os.time() },
+                }
+            end,
+            downloadItemToFile = function(_, book, opts, api, staged_path)
+                assert.are.equal(item, book)
+                assert.are.equal(30, opts.request_timeout)
+                assert.are_not.equal(plugin.api, api)
+                assert.are.equal(stage, staged_path)
+                assert.is_nil(io.open(path, "rb"))
+                local file = assert(io.open(staged_path, "wb"))
+                file:write("test content")
+                file:close()
+                return true
+            end,
+            recordDownload = function(_, book)
+                local file = assert(io.open(book.dest_path, "rb"))
+                local content = file:read("*a")
+                file:close()
+                assert.are.equal("test content", content)
+                recorded = true
+            end,
+        }
+        local ok, err = pcall(plugin.syncShelfNow, plugin, true, { on_complete = function(value) result = value end })
+        os.remove(path)
+        os.remove(stage)
+        assert.is_true(ok, err)
+        assert.is_true(recorded)
+        assert.are.equal(1, result.synced)
+        assert.is_false(plugin._shelf_sync_running)
     end)
 end)

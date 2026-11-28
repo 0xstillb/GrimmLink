@@ -13,6 +13,12 @@ function M.install(Grimmlink, deps)
     local normalizeSsid = deps.normalizeSsid
     local nowUtc = deps.nowUtc
     local safeToString = deps.safeToString
+
+local function normalizeConnectionUrl(value)
+    local url = safeToString(value):match("^%s*(.-)%s*$"):gsub("/+$", "")
+    if url == "http:" or url == "https:" then return "" end
+    return url
+end
 function Grimmlink:getCurrentSSID()
     if not NetworkMgr then
         return nil
@@ -69,8 +75,8 @@ function Grimmlink:resolveServerUrl(force_refresh)
     if _force_refresh then
         -- Keep parameter for explicit caller intent; resolution is currently always refreshed.
     end
-    local local_url = safeToString(self.server_url):gsub("/$", "")
-    local remote_url = safeToString(self.remote_url):gsub("/$", "")
+    local local_url = normalizeConnectionUrl(self.server_url)
+    local remote_url = normalizeConnectionUrl(self.remote_url)
     local current_ssid = self:getCurrentSSID()
     local now_ts = nowUtc()
     local local_fail_cooldown = tonumber(self.local_fail_cooldown_seconds) or 60
@@ -154,7 +160,7 @@ function Grimmlink:refreshApiClient(force_refresh)
             -- Avoid remote->local fallback because it doubles blocking timeout and
             -- can freeze UI when remote is down.
             if self.active_url_source == "local" then
-                self.api:setFallbackUrl(safeToString(self.remote_url):gsub("/$", ""))
+                self.api:setFallbackUrl(normalizeConnectionUrl(self.remote_url))
             else
                 self.api:setFallbackUrl(nil)
             end
@@ -170,7 +176,7 @@ function Grimmlink:configureServerUrl()
         current_value = "http://"
     end
     self:showTextInput(_("Local URL (home network)"), current_value, "http://192.168.1.100:6060", false, function(value)
-        local normalized = safeToString(value):gsub("/$", "")
+        local normalized = normalizeConnectionUrl(value)
         self:saveSetting("server_url", normalized)
         self:refreshApiClient()
         self:showTextInput(
@@ -192,7 +198,7 @@ function Grimmlink:configureRemoteUrl()
         current_value = "http://"
     end
     self:showTextInput(_("Remote URL (external)"), current_value, "https://grimmory.example.com", false, function(value)
-        local normalized = safeToString(value):gsub("/$", "")
+        local normalized = normalizeConnectionUrl(value)
         self:saveSetting("remote_url", normalized)
         self:refreshApiClient()
         self:showTextInput(
@@ -251,8 +257,8 @@ function Grimmlink:saveConnectionSettings(server_url, username, password, remote
     if type(opts.remote_url_nickname) == "string" then
         remote_url_nickname = opts.remote_url_nickname
     end
-    local normalized_url = safeToString(server_url):gsub("/$", "")
-    local normalized_remote = safeToString(remote_url):gsub("/$", "")
+    local normalized_url = normalizeConnectionUrl(server_url)
+    local normalized_remote = normalizeConnectionUrl(remote_url)
     self:saveSetting("server_url", normalized_url)
     self:saveSetting("remote_url", normalized_remote)
     self:saveSetting("local_url_nickname", normalizeNickname(local_url_nickname))
@@ -403,6 +409,43 @@ function Grimmlink:getTargetDisplayLabel(active_source)
     return self:getActiveSourceLabel(source)
 end
 
+function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fallback)
+    local api = self.api
+    local worker_api = setmetatable({}, getmetatable(api))
+    for key, value in pairs(api) do
+        worker_api[key] = value
+    end
+    if disable_fallback then
+        worker_api.fallback_url = nil
+    end
+    local server_url, remote_url = self.server_url, self.remote_url
+    local username, password = self.username, self.password
+    local original_token = api.session_token
+    return self:runAdapterTask(function()
+        local success, response, code, details = request(worker_api)
+        if not success then response = safeToString(response) end
+        return {
+            success = success, response = response, code = code, details = details,
+            session_token = worker_api.session_token, session_expires_at = worker_api.session_expires_at,
+            session_cleared = original_token ~= nil and worker_api.session_token == nil,
+        }
+    end, function(completed, result)
+        if not completed or self.api ~= api or self.server_url ~= server_url or self.remote_url ~= remote_url
+            or self.username ~= username or self.password ~= password or api.server_url ~= worker_api.server_url then
+            return on_done(nil)
+        end
+        if not result then
+            return on_done(false, _("Background Adapter request returned no result"))
+        end
+        if api.session_token == original_token and not (result.details and result.details.used_fallback)
+            and (result.success or result.session_cleared) then
+            api.session_token = result.session_token
+            api.session_expires_at = result.session_expires_at
+        end
+        return on_done(result.success, result.response, result.code, result.details)
+    end, trap_widget)
+end
+
 function Grimmlink:testConnection(diagnostics_mode)
     local show_diagnostics = diagnostics_mode == true
     if not self:requireReady({ require_api = true }) then
@@ -422,39 +465,32 @@ function Grimmlink:testConnection(diagnostics_mode)
     local tested_url = safeToString(self.active_url or self.server_url):gsub("/$", "")
     local current_ssid = self.last_resolved_ssid or self:getCurrentSSID()
     local active_source = self.active_url_source or "unknown"
-    -- First-use Adapter login can auto-link the verified KOReader identity to
-    -- the bound Metadata account, which requires several Grimmory round trips.
-    -- Keep the diagnostic timeout long enough for that legitimate cold path.
-    local auth_timeout = 10
+    if self._connection_test_running then return false end
+    self._connection_test_running = true
+    local route_reason = self.last_url_switch_reason
     local loading_widget = InfoMessage:new{
         text = _("Testing connection..."),
         timeout = 120,
     }
     UIManager:show(loading_widget)
-    if UIManager and type(UIManager.forceRePaint) == "function" then
-        pcall(UIManager.forceRePaint, UIManager)
-    end
     local started_at = nowUtc()
-    local saved_fallback_url = nil
-    local fallback_temporarily_disabled = false
-    if self.api and type(self.api.setFallbackUrl) == "function" then
-        saved_fallback_url = safeToString(self.api.fallback_url)
-        if saved_fallback_url ~= "" then
-            self.api:setFallbackUrl(nil)
-            fallback_temporarily_disabled = true
-        end
-    end
-    local success, response, code, details = self.api:testAuth(auth_timeout)
-    if fallback_temporarily_disabled and self.api and type(self.api.setFallbackUrl) == "function" then
-        self.api:setFallbackUrl(saved_fallback_url)
-    end
-    pcall(UIManager.close, UIManager, loading_widget)
+    return self:runAdapterRequest(function(api)
+        return api:checkConnection(30, 12)
+    end, function(success, response, code, details)
+        self._connection_test_running = false
+        loading_widget.dismiss_callback = nil
+        UIManager:close(loading_widget)
+        if success == nil then return false end
+        return self:reportConnectionTest(show_diagnostics, tested_url, current_ssid, active_source,
+            route_reason, started_at, success, response, code, details)
+    end, loading_widget, true)
+end
+
+function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ssid, active_source,
+        route_reason, started_at, success, response, code, details)
     local elapsed_seconds = math.max(0, nowUtc() - started_at)
-    local used_fallback = details and details.used_fallback == true
-    if used_fallback and details.used_url and details.used_url ~= "" then
-        tested_url = details.used_url
-        active_source = "fallback"
-    end
+    local stage = details and details.connection_stage
+    local stage_label = stage == "session_check" and _("Existing session check") or _("New session authentication")
 
     if success then
         self.last_connection_test_at = nowUtc()
@@ -468,20 +504,15 @@ function Grimmlink:testConnection(diagnostics_mode)
             T(_("Duration: %1s"), tostring(elapsed_seconds)),
         }
         if show_diagnostics then
+            lines[#lines + 1] = T(_("Step: %1"), stage_label)
+            if details and details.request_elapsed_ms then
+                lines[#lines + 1] = T(_("Request time: %1ms"), tostring(details.request_elapsed_ms))
+            end
             lines[#lines + 1] = T(_("Tested URL: %1"), formatUrlForDisplay(tested_url, 64))
             lines[#lines + 1] = T(_("Route source: %1"), safeToString(active_source))
-            lines[#lines + 1] = T(_("Switch reason: %1"), safeToString(self.last_url_switch_reason))
+            lines[#lines + 1] = T(_("Switch reason: %1"), safeToString(route_reason))
         end
-        if used_fallback then
-            local cooldown_seconds = tonumber(self.local_fail_cooldown_seconds) or 60
-            self._local_fail_cooldown_until = nowUtc() + cooldown_seconds
-            self.active_url_source = "fallback"
-            self.active_url = tested_url
-            self.last_url_switch_at = nowUtc()
-            self.last_url_switch_reason = "local_failed_remote_fallback"
-            lines[#lines + 1] = _("Local URL failed. Tried Remote URL temporarily.")
-            lines[#lines + 1] = _("Remote fallback succeeded.")
-        elseif active_source == "remote" then
+        if active_source == "remote" or active_source == "fallback" then
             lines[#lines + 1] = _("Using Remote URL.")
         end
         self:showMessage(table.concat(lines, "\n"), 6)
@@ -517,6 +548,33 @@ function Grimmlink:testConnection(diagnostics_mode)
         T(_("Duration: %1s"), tostring(elapsed_seconds)),
     }
     if show_diagnostics then
+        lines[#lines + 1] = T(_("Step: %1"), stage_label)
+        if code then lines[#lines + 1] = T(_("HTTP status: %1"), tostring(code)) end
+        if details and details.adapter_health_ok ~= nil then
+            local health_label = details.adapter_health_ok and _("reachable") or _("unexpected or missing response")
+            lines[#lines + 1] = T(_("Adapter health endpoint: %1"), health_label)
+            if details.adapter_health_elapsed_ms then
+                lines[#lines + 1] = T(_("Health response time: %1ms"), tostring(details.adapter_health_elapsed_ms))
+            end
+            if details.adapter_health_error then
+                lines[#lines + 1] = T(_("Health check error: %1"), details.adapter_health_error)
+            end
+        end
+        if details and details.direct_tcp_available ~= nil then
+            local tcp_label = details.direct_tcp_available and _("reachable") or _("unreachable")
+            lines[#lines + 1] = T(_("Direct TCP to Adapter: %1"), tcp_label)
+            if details.direct_tcp_elapsed_ms then
+                lines[#lines + 1] = T(_("TCP response time: %1ms"), tostring(details.direct_tcp_elapsed_ms))
+            end
+            if details.direct_tcp_error then
+                lines[#lines + 1] = T(_("TCP error: %1"), details.direct_tcp_error)
+            end
+            local proxy_label = details.http_proxy_configured and _("enabled") or _("disabled")
+            lines[#lines + 1] = T(_("KOReader HTTP proxy: %1"), proxy_label)
+        end
+        if details and details.request_elapsed_ms then
+            lines[#lines + 1] = T(_("Request time: %1ms"), tostring(details.request_elapsed_ms))
+        end
         lines[#lines + 1] = T(_("Tested URL: %1"), formatUrlForDisplay(tested_url, 64))
         lines[#lines + 1] = T(_("Route source: %1"), safeToString(active_source))
         lines[#lines + 1] = T(_("Failure reason: %1"), diagnosed.category)
@@ -524,11 +582,8 @@ function Grimmlink:testConnection(diagnostics_mode)
         lines[#lines + 1] = T(_("Next suggestion: %1"), diagnosed.suggestion)
     else
         lines[#lines + 1] = T(_("Failure reason: %1"), diagnosed.category)
-    end
-    if details and details.fallback_attempted == true then
-        lines[#lines + 1] = _("Local URL failed. Trying Remote URL temporarily.")
-        if details.fallback_success ~= true then
-            lines[#lines + 1] = _("Remote fallback failed.")
+        if diagnosed.safe_error ~= "" then
+            lines[#lines + 1] = T(_("Details: %1"), diagnosed.safe_error)
         end
     end
     self:showMessage(table.concat(lines, "\n"), 8)

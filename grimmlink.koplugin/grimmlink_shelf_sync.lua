@@ -1189,7 +1189,7 @@ function ShelfSync:prepareSyncPlan(opts)
 
         remote_books = opts.preloaded_remote_books
         if type(remote_books) == "table" then
-            progress("Using cached shelf books snapshot...")
+            progress("Using preloaded shelf books snapshot...")
         else
             progress("Fetching shelf books from server...")
             local ok, fetched_books, fetch_code = self.api:getShelfBooks(shelf_id, shelf_type)
@@ -1596,6 +1596,14 @@ end
 --   on_progress(bytes, total)  progress callback
 --   is_cancelled() → bool     cancel check
 function ShelfSync:executeDownload(item, shelf_id, sync_start, download_opts)
+    local opts = download_opts or {}
+    local ok, err = self:downloadItemToFile(item, opts)
+    if not ok then return false, err end
+    self:recordDownload(item, shelf_id, sync_start, opts.downloaded_files_to_refresh, opts.downloaded_files_to_refresh_set)
+    return true
+end
+
+function ShelfSync:downloadItemToFile(item, download_opts, api, staging_path)
     if not item or not item.book_id or not item.dest_path then
         return false, "invalid download item"
     end
@@ -1608,44 +1616,18 @@ function ShelfSync:executeDownload(item, shelf_id, sync_start, download_opts)
         dl_opts.expected_size_kb = book.fileSizeKb
     end
     dl_opts.book_hash = book and (book.bookHash or book.hash) or nil
-    local resolved_format = resolveBookFormat(book)
+    local resolved_format = resolveBookFormat(book) or item.dest_path:match("%.([^./]+)$")
     if resolved_format then
         dl_opts.expected_format = resolved_format
     end
 
-    local dl_ok, dl_err = self.api:downloadBookToFile(book_id, item.dest_path, dl_opts)
-    if dl_ok then
-        self.db:upsertShelfSyncEntry({
-            book_id              = book_id,
-            shelf_id             = shelf_id,
-            shelf_type           = normalizeShelfType(item.shelf_type),
-            remote_filename      = book.fileName,
-            remote_title         = book.title,
-            remote_author        = book.author,
-            remote_format        = book.fileFormat,
-            remote_file_size_kb  = book.fileSizeKb,
-            remote_series_name   = book.seriesName,
-            remote_series_number = book.seriesNumber,
-            local_path           = item.dest_path,
-            downloaded_at        = os.time(),
-            last_seen_in_shelf_at = sync_start,
-            downloaded_by_grimmlink = 1,
-        })
-        if self.db.saveBookCache then
-            self.db:saveBookCache(item.dest_path, "", book_id, book.title, book.author)
-        end
-        self:queueDownloadedFileForRefresh(
-            item.dest_path,
-            dl_opts.downloaded_files_to_refresh,
-            dl_opts.downloaded_files_to_refresh_set
-        )
-        logger.info("GrimmLink ShelfSync: downloaded bookId=" .. tostring(book_id) .. " to " .. item.dest_path)
-        return true
-    else
+    local dl_ok, dl_err = (api or self.api):downloadBookToFile(book_id, staging_path or item.dest_path, dl_opts)
+    if not dl_ok then
         local err = "Failed to download bookId=" .. tostring(book_id) .. ": " .. tostring(dl_err)
         logger.warn("GrimmLink ShelfSync:", err)
         return false, err
     end
+    return true
 end
 
 --- Start an async (non-blocking) download for one book.
