@@ -698,13 +698,15 @@ describe("GrimmLink database helpers", function()
             remote_file_size_kb = { size = 128 },
             remote_series_name = false,
             remote_series_number = { number = 2 },
+            remote_language = "th",
             local_path = "/books/Magic.epub",
             downloaded_at = "1710000000",
             last_seen_in_shelf_at = true,
             downloaded_by_grimmlink = 1,
         }))
 
-        assert.are.equal(15, bound_count)
+        assert.are.equal(16, bound_count)
+        assert.are.equal("th", bound_args[16])
         assert.are.equal(77, bound_args[1])
         assert.are.equal(5, bound_args[2])
         assert.are.equal("magic", bound_args[3])

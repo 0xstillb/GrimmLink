@@ -358,6 +358,7 @@ Database.schema_sql = {
             remote_file_size_kb INTEGER,
             remote_series_name TEXT,
             remote_series_number REAL,
+            remote_language TEXT,
             local_path TEXT,
             downloaded_at INTEGER,
             last_seen_in_shelf_at INTEGER,
@@ -482,7 +483,9 @@ function Database:repairSchema()
     if self:_migrateShelfSyncV2() == false then
         return false
     end
-    self:_migrateShelfSyncSeriesColumns()
+    if not self:_migrateShelfSyncMetadataColumns() then
+        return false
+    end
     if not self:_exec("DELETE FROM pending_progress WHERE kind <> 'native'") then
         return false
     end
@@ -611,7 +614,7 @@ function Database:_migrateShelfSyncV2()
                     %s, %s, 'regular', %s, %s, %s,
                     %s, %s, %s, %s,
                     %s, %s, %s, %s,
-                    %s, %s
+                    %s, %s, %s
                 FROM shelf_sync_map
             ]],
             colOr(cols, "book_id", "0"),
@@ -628,7 +631,8 @@ function Database:_migrateShelfSyncV2()
             colOr(cols, "last_seen_in_shelf_at", "NULL"),
             colOr(cols, "downloaded_by_grimmlink", "1"),
             colOr(cols, "created_at", "strftime('%s', 'now')"),
-            colOr(cols, "updated_at", "strftime('%s', 'now')")
+            colOr(cols, "updated_at", "strftime('%s', 'now')"),
+            colOr(cols, "remote_language", "NULL")
         )
 
         local migration_sql = {
@@ -646,6 +650,7 @@ function Database:_migrateShelfSyncV2()
                     remote_file_size_kb INTEGER,
                     remote_series_name TEXT,
                     remote_series_number REAL,
+                    remote_language TEXT,
                     local_path TEXT,
                     downloaded_at INTEGER,
                     last_seen_in_shelf_at INTEGER,
@@ -660,7 +665,7 @@ function Database:_migrateShelfSyncV2()
                     book_id, shelf_id, shelf_type, remote_filename, remote_title, remote_author,
                     remote_format, remote_file_size_kb, remote_series_name, remote_series_number,
                     local_path, downloaded_at, last_seen_in_shelf_at, downloaded_by_grimmlink,
-                    created_at, updated_at
+                    created_at, updated_at, remote_language
                 )
             ]] .. select_sql,
             "DROP TABLE shelf_sync_map",
@@ -803,21 +808,19 @@ function Database:_migrateShelfSyncV2()
         and migrateShelfSyncTombstones()
 end
 
-function Database:_migrateShelfSyncSeriesColumns()
-    local has_column = false
-    local stmt = self.conn and self.conn:prepare("PRAGMA table_info(shelf_sync_map)")
-    if stmt then
-        for row in stmt:rows() do
-            if row[2] == "remote_series_name" then
-                has_column = true
-                break
-            end
+function Database:_migrateShelfSyncMetadataColumns()
+    local columns = self:_tableColumns("shelf_sync_map")
+    for _, spec in ipairs({
+        { "remote_series_name", "TEXT" },
+        { "remote_series_number", "REAL" },
+        { "remote_language", "TEXT" },
+    }) do
+        if not columns[spec[1]]
+            and not self:_exec("ALTER TABLE shelf_sync_map ADD COLUMN " .. spec[1] .. " " .. spec[2]) then
+            return false
         end
-        stmt:close()
     end
-    if has_column then return end
-    self:_exec("ALTER TABLE shelf_sync_map ADD COLUMN remote_series_name TEXT")
-    self:_exec("ALTER TABLE shelf_sync_map ADD COLUMN remote_series_number REAL")
+    return true
 end
 
 function Database:init(db_name)
@@ -1823,6 +1826,7 @@ local function mapShelfEntry(row)
         downloaded_by_grimmlink = (tonumber(row[15]) or 0) == 1 and 1 or 0,
         created_at = tonumber(row[16]) or row[16],
         updated_at = tonumber(row[17]) or row[17],
+        remote_language = row[18],
     }
 end
 
@@ -1830,7 +1834,7 @@ local SHELF_SYNC_SELECT = [[
     SELECT id, book_id, shelf_id, shelf_type, remote_filename, remote_title, remote_author,
            remote_format, remote_file_size_kb, remote_series_name, remote_series_number,
            local_path, downloaded_at, last_seen_in_shelf_at, downloaded_by_grimmlink,
-           created_at, updated_at
+           created_at, updated_at, remote_language
     FROM shelf_sync_map
 ]]
 
@@ -1985,8 +1989,8 @@ function Database:upsertShelfSyncEntry(entry)
         INSERT INTO shelf_sync_map (
             book_id, shelf_id, shelf_type, remote_filename, remote_title, remote_author,
             remote_format, remote_file_size_kb, remote_series_name, remote_series_number,
-            local_path, downloaded_at, last_seen_in_shelf_at, downloaded_by_grimmlink, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            local_path, downloaded_at, last_seen_in_shelf_at, downloaded_by_grimmlink, updated_at, remote_language
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(book_id, shelf_id, shelf_type) DO UPDATE SET
             remote_filename = excluded.remote_filename,
             remote_title = excluded.remote_title,
@@ -1995,6 +1999,7 @@ function Database:upsertShelfSyncEntry(entry)
             remote_file_size_kb = excluded.remote_file_size_kb,
             remote_series_name = excluded.remote_series_name,
             remote_series_number = excluded.remote_series_number,
+            remote_language = COALESCE(excluded.remote_language, shelf_sync_map.remote_language),
             local_path = excluded.local_path,
             downloaded_at = excluded.downloaded_at,
             last_seen_in_shelf_at = excluded.last_seen_in_shelf_at,
@@ -2021,7 +2026,8 @@ function Database:upsertShelfSyncEntry(entry)
         sqliteInteger(entry.downloaded_at) or nowEpoch(),
         sqliteInteger(entry.last_seen_in_shelf_at) or nowEpoch(),
         entry.downloaded_by_grimmlink == false and 0 or 1,
-        nowEpoch()
+        nowEpoch(),
+        sqliteText(entry.remote_language)
     )
     local ok = stmt:step() == SQ3.DONE
     stmt:close()
@@ -2043,6 +2049,7 @@ function Database:upsertShelfSyncMap(book, shelf_id, shelf_type, local_path)
         remote_file_size_kb = book.fileSizeKb or book.remote_file_size_kb,
         remote_series_name = book.seriesName or book.remote_series_name,
         remote_series_number = book.seriesNumber or book.remote_series_number,
+        remote_language = book.language or book.remote_language,
         local_path = local_path,
         downloaded_at = book.downloaded_at,
         last_seen_in_shelf_at = book.last_seen_in_shelf_at,

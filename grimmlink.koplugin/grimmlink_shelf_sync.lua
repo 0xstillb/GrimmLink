@@ -1084,7 +1084,9 @@ local function computeShelfSnapshotToken(remote_books)
         local name = tostring(book.fileName or "")
         local size_kb = tonumber(book.fileSizeKb or book.file_size_kb) or 0
         local fmt = tostring(book.fileFormat or book.file_format or book.extension or "")
-        lines[#lines + 1] = tostring(book_id) .. "|" .. name .. "|" .. tostring(size_kb) .. "|" .. fmt
+        lines[#lines + 1] = table.concat({ tostring(book_id), name, tostring(size_kb), fmt,
+            tostring(book.seriesName or ""), tostring(book.seriesNumber or ""), tostring(book.language or ""),
+        }, "|")
     end
     table.sort(lines)
 
@@ -1429,6 +1431,7 @@ function ShelfSync:prepareSyncPlan(opts)
                     remote_file_size_kb = existing.remote_file_size_kb or book.fileSizeKb,
                     remote_series_name = book.seriesName or existing.remote_series_name,
                     remote_series_number = book.seriesNumber or existing.remote_series_number,
+                    remote_language = book.language or existing.remote_language,
                     local_path = existing.local_path,
                     downloaded_at = existing.downloaded_at,
                     last_seen_in_shelf_at = sync_start,
@@ -1470,6 +1473,7 @@ function ShelfSync:prepareSyncPlan(opts)
                                 remote_file_size_kb = existing.remote_file_size_kb or book.fileSizeKb,
                                 remote_series_name = book.seriesName or existing.remote_series_name,
                                 remote_series_number = book.seriesNumber or existing.remote_series_number,
+                                remote_language = book.language or existing.remote_language,
                                 local_path = cached_path,
                                 downloaded_at = existing.downloaded_at,
                                 last_seen_in_shelf_at = sync_start,
@@ -1499,6 +1503,7 @@ function ShelfSync:prepareSyncPlan(opts)
                             remote_file_size_kb = book.fileSizeKb,
                             remote_series_name = book.seriesName,
                             remote_series_number = book.seriesNumber,
+                            remote_language = book.language,
                             local_path = mapping.local_path,
                             downloaded_at = mapping.downloaded_at or os.time(),
                             last_seen_in_shelf_at = sync_start,
@@ -1538,6 +1543,7 @@ function ShelfSync:prepareSyncPlan(opts)
                             remote_file_size_kb = book.fileSizeKb,
                             remote_series_name = book.seriesName,
                             remote_series_number = book.seriesNumber,
+                            remote_language = book.language,
                             local_path = candidate_path,
                             downloaded_at = os.time(),
                             last_seen_in_shelf_at = sync_start,
@@ -1664,6 +1670,7 @@ function ShelfSync:recordDownload(item, shelf_id, sync_start, downloaded_files_t
         remote_file_size_kb  = book.fileSizeKb,
         remote_series_name   = book.seriesName,
         remote_series_number = book.seriesNumber,
+        remote_language = book.language,
         local_path           = item.dest_path,
         downloaded_at        = os.time(),
         last_seen_in_shelf_at = sync_start,
@@ -2067,6 +2074,7 @@ function ShelfSync:writeMetadataIndex(shelf_id, shelf_type_or_download_dir, down
                         author       = e.remote_author,
                         series       = e.remote_series_name,
                         seriesIndex  = e.remote_series_number,
+                        language     = e.remote_language,
                         format       = e.remote_format,
                     }
                 else
@@ -2182,6 +2190,7 @@ function ShelfSync:upsertBookInfoCache(shelf_id)
 
     local has_series = columns["series"]
     local has_series_index = columns["series_index"]
+    local has_language = columns["language"]
     local has_keywords = columns["keywords"]
     local canonical_dir_expr = canonicalDirectorySqlExpr()
     local dedupe_sql = "DELETE FROM bookinfo WHERE bcid NOT IN ("
@@ -2222,6 +2231,9 @@ function ShelfSync:upsertBookInfoCache(shelf_id)
                     if has_series_index and e.remote_series_number then
                         sets[#sets + 1] = "series_index = ?"; vals[#vals + 1] = e.remote_series_number
                     end
+                    if has_language and e.remote_language and e.remote_language ~= "" then
+                        sets[#sets + 1] = "language = ?"; vals[#vals + 1] = e.remote_language
+                    end
                     if #sets > 0 then
                         vals[#vals + 1] = fname
                         vals[#vals + 1] = dir
@@ -2248,6 +2260,9 @@ function ShelfSync:upsertBookInfoCache(shelf_id)
                     end
                     if has_series_index and e.remote_series_number then
                         col_names[#col_names+1]="series_index"; placeholders[#placeholders+1]="?"; vals[#vals+1]=e.remote_series_number
+                    end
+                    if has_language and e.remote_language and e.remote_language ~= "" then
+                        col_names[#col_names+1]="language"; placeholders[#placeholders+1]="?"; vals[#vals+1]=e.remote_language
                     end
                     if columns["has_meta"] then
                         col_names[#col_names+1]="has_meta"; placeholders[#placeholders+1]="?"; vals[#vals+1]="Y"
@@ -2330,6 +2345,7 @@ function ShelfSync:rebuildBookInfoCacheFromIndex(download_dir)
 
     local has_series = columns["series"]
     local has_series_index = columns["series_index"]
+    local has_language = columns["language"]
     local counts = { inserted = 0, updated = 0, skipped = 0 }
     local canonical_dir_expr = canonicalDirectorySqlExpr()
     local dedupe_sql = "DELETE FROM bookinfo WHERE bcid NOT IN ("
@@ -2368,6 +2384,9 @@ function ShelfSync:rebuildBookInfoCacheFromIndex(download_dir)
                 if has_series_index and entry.seriesIndex then
                     sets[#sets + 1] = "series_index = ?"; vals[#vals + 1] = entry.seriesIndex
                 end
+                if has_language and entry.language and entry.language ~= "" then
+                    sets[#sets + 1] = "language = ?"; vals[#vals + 1] = entry.language
+                end
                 if #sets > 0 then
                     vals[#vals + 1] = fname
                     vals[#vals + 1] = dir
@@ -2384,6 +2403,9 @@ function ShelfSync:rebuildBookInfoCacheFromIndex(download_dir)
                 if entry.author then col_names[#col_names+1]="authors"; placeholders[#placeholders+1]="?"; vals[#vals+1]=entry.author end
                 if has_series and entry.series then col_names[#col_names+1]="series"; placeholders[#placeholders+1]="?"; vals[#vals+1]=entry.series end
                 if has_series_index and entry.seriesIndex then col_names[#col_names+1]="series_index"; placeholders[#placeholders+1]="?"; vals[#vals+1]=entry.seriesIndex end
+                if has_language and entry.language and entry.language ~= "" then
+                    col_names[#col_names+1]="language"; placeholders[#placeholders+1]="?"; vals[#vals+1]=entry.language
+                end
                 if columns["has_meta"] then col_names[#col_names+1]="has_meta"; placeholders[#placeholders+1]="?"; vals[#vals+1]="Y" end
                 local sql = "INSERT INTO bookinfo (" .. table.concat(col_names, ", ") .. ") VALUES (" .. table.concat(placeholders, ", ") .. ")"
                 local s = cache_conn:prepare(sql)
