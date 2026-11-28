@@ -238,6 +238,18 @@ function Grimmlink:onReaderReady()
     if not self.enabled then
         return
     end
+    local document = self.ui and self.ui.document
+    local props = self.ui and self.ui.doc_props
+    if document and document.is_pdf and document.file and props and self.db then
+        local entry = self.db:getShelfSyncEntryByLocalPath(document.file)
+        if entry then
+            props.series = props.series or entry.remote_series_name
+            if props.series == entry.remote_series_name then
+                props.series_index = props.series_index or entry.remote_series_number
+            end
+            props.language = props.language or entry.remote_language
+        end
+    end
     self:scheduleOpenDocumentSession("reader_ready")
 end
 

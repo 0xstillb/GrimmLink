@@ -945,6 +945,7 @@ function APIClient:normalizeShelfBookObject(book)
         fileSize = tonumber(book.fileSize or book.file_size),
         seriesName = firstNonemptyString(book.seriesName, book.series_name),
         seriesNumber = tonumber(book.seriesNumber or book.series_number),
+        language = firstNonemptyString(book.language),
         bookHash = book_hash,
         hash = book_hash,
     }

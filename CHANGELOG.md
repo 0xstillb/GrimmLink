@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Show synced series, series index, and language in PDF Book Information, including books already downloaded when their shelf is synced again.
+
 # [v3.0.1]
 
 - Reuse the authenticated Adapter session on repeated connection tests. Report whether the session check or sign-in timed out and whether the Adapter health endpoint was reachable.

@@ -138,6 +138,8 @@ Adapter V2 currently supports regular shelves. The Magic Shelf menu remains visi
 | Batched pending-removal drain for large shelves | ✅ |
 | SimpleUI bookinfo refresh | ✅ |
 
+PDFs imported through Shelf Sync display the synced series, series index, and language in Book Information. Language requires an Adapter that includes it in the shelf response.
+
 Shelf sync loads every Adapter page in the background and stops before applying changes if a page is missing or its boundary changes. This keeps a slow or incomplete response from freezing KOReader or causing a partial shelf update. Shelf sync is designed to keep Grimmory as the source of truth while making selected books available locally on the device.
 
 ---

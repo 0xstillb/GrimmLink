@@ -520,6 +520,7 @@ describe("GrimmLink shelf sync download directory", function()
                 }
             end
 
+            local updated_entry
             local sync = ShelfSync:new({
                 getShelfMappingsByShelf = function()
                     return shelf_entries
@@ -527,7 +528,8 @@ describe("GrimmLink shelf sync download directory", function()
                 getAllShelfSyncEntries = function()
                     return shelf_entries
                 end,
-                upsertShelfSyncEntry = function()
+                upsertShelfSyncEntry = function(_, entry)
+                    if entry.book_id == 1 then updated_entry = entry end
                     return true
                 end,
             }, {
@@ -559,6 +561,23 @@ describe("GrimmLink shelf sync download directory", function()
             assert.are.equal(size, plan_second.result.skipped)
             assert.are.equal(0, #plan_second.download_queue)
             assert.is_true(plan_second.cleanup.remote_delete_sync == false)
+
+            remote_books[1].seriesName = "Series"
+            remote_books[1].seriesNumber = 2.5
+            remote_books[1].language = "th"
+            local metadata_plan = sync:prepareSyncPlan({
+                shelf_id = 12,
+                shelf_type = "regular",
+                download_dir = "/storage/emulated/0/koreader/books/Book",
+                remote_delete_sync = true,
+                previous_snapshot_token = plan_first.result.snapshot_token,
+                preloaded_remote_books = remote_books,
+            })
+            assert.is_nil(metadata_plan.result.snapshot_unchanged)
+            assert.are.equal(0, #metadata_plan.download_queue)
+            assert.are.equal("Series", updated_entry.remote_series_name)
+            assert.are.equal(2.5, updated_entry.remote_series_number)
+            assert.are.equal("th", updated_entry.remote_language)
         end
     end)
 

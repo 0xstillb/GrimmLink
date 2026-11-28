@@ -3441,6 +3441,27 @@ describe("GrimmLink helper methods", function()
         assert.are.equal("GrimmLink Sync Shelf", Dispatcher.registered_actions.GrimmLinkSyncShelf.title)
     end)
 
+    it("fills missing PDF Book Information from the synced shelf", function()
+        local plugin = newPlugin()
+        plugin.enabled = true
+        plugin.ui = {
+            document = { file = "/books/Novel.pdf", is_pdf = true },
+            doc_props = { language = "ja" },
+        }
+        plugin.db.getShelfSyncEntryByLocalPath = function(_, path)
+            assert.are.equal("/books/Novel.pdf", path)
+            return { remote_series_name = "Novel", remote_series_number = 2.5, remote_language = "th" }
+        end
+        plugin.ensureMainMenuRegistered = function() end
+        plugin.scheduleOpenDocumentSession = function() end
+
+        plugin:onReaderReady()
+        assert.same({ series = "Novel", series_index = 2.5, language = "ja" }, plugin.ui.doc_props)
+        plugin.ui.doc_props = {}
+        plugin:onReaderReady()
+        assert.same({ series = "Novel", series_index = 2.5, language = "th" }, plugin.ui.doc_props)
+    end)
+
     it("starts a session after reader UI settles when a document is ready", function()
         local plugin = newPlugin()
         local menu_registered = 0
