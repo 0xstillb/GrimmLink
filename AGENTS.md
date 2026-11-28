@@ -69,7 +69,7 @@ gh release view v<X.Y.Z> --repo 0xstillb/GrimmLink
 - version badge ด้านบน
 - บล็อก `## Version`
 
-หลังปล่อย tag และ CI ผ่านแล้ว ต้อง sync local กลับให้ตรงแบบนี้:
+หลังปล่อย tag และ CI ผ่านแล้ว ให้เปิด PR จาก branch `release/metadata-v<X.Y.Z>` เข้า `Main` แล้วรอให้ PR merge ก่อน sync local:
 
 ```bash
 git fetch origin --tags
@@ -84,7 +84,7 @@ CI จะทำให้เอง:
 - รัน `generate-version.sh`
 - สร้าง `grimmlink.koplugin.zip` และ `grimmlink.koplugin-<X.Y.Z>.zip`
 - สร้าง GitHub Release พร้อม assets และ changelog
-- sync `README.md` + `grimmlink.koplugin/plugin_version.lua` + `_meta.lua` กลับเข้า `origin/Main` อัตโนมัติ
+- สร้าง branch `release/metadata-v<X.Y.Z>` พร้อม `README.md`, `grimmlink.koplugin/plugin_version.lua` และ `_meta.lua` สำหรับ PR เข้า `Main`
 
 ## Code Layout + File Edit Rules
 

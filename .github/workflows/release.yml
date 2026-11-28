@@ -121,14 +121,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Sync release metadata to Main
+      - name: Prepare release metadata for Main
         env:
           TAG_COMMIT: ${{ steps.release_meta.outputs.tag_commit }}
           VERSION: ${{ steps.release_meta.outputs.version }}
         run: |
           git fetch origin Main
           if [ "$(git rev-parse FETCH_HEAD)" != "$TAG_COMMIT" ]; then
-            echo "Main no longer points to $TAG_COMMIT. Skipping the version sync."
+            echo "Main no longer points to $TAG_COMMIT. Skipping the release metadata branch."
             exit 0
           fi
 
@@ -139,4 +139,14 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git commit -m "chore(release): sync version metadata for ${VERSION}"
-          git push origin HEAD:refs/heads/Main
+          BRANCH="release/metadata-${VERSION}"
+          EXISTING=$(git ls-remote --heads origin "refs/heads/$BRANCH")
+          if [ -n "$EXISTING" ]; then
+            git fetch origin "refs/heads/$BRANCH"
+            git diff --exit-code FETCH_HEAD HEAD -- README.md grimmlink.koplugin/plugin_version.lua grimmlink.koplugin/_meta.lua
+          else
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
+
+          echo "Review and merge the release metadata into Main." >> "$GITHUB_STEP_SUMMARY"
+          echo "[Open a pull request](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/Main...${BRANCH}?expand=1)" >> "$GITHUB_STEP_SUMMARY"
