@@ -1,0 +1,172 @@
+local DataStorage = require("datastorage")
+local http = require("socket.http")
+local socket = require("socket")
+local url = require("socket.url")
+
+local M = {}
+local next_request = 0
+
+function M.supports(address)
+    local parsed = type(address) == "string" and url.parse(address)
+    return parsed and parsed.scheme == "http" and parsed.host
+        and parsed.host:match("^%d+%.%d+%.%d+%.%d+$") ~= nil
+        and (http.PROXY == nil or http.PROXY == "")
+end
+
+local function requestLabel(req)
+    local path = (url.parse(req.url) or {}).path
+    if path == "/healthcheck" then return "adapter_health" end
+    if path == "/api/grimmlink/v2/auth/session" then return "session_create" end
+    if path == "/api/grimmlink/v2/books/read-statuses" then return "session_check" end
+    return req.method == "GET" and "adapter_read" or "adapter_write"
+end
+
+local function classify(err)
+    local text = tostring(err or ""):lower()
+    if text:find("timeout", 1, true) then return "timeout" end
+    if text:find("refused", 1, true) then return "connection refused" end
+    if text:find("unreachable", 1, true) then return "unreachable" end
+    if text:find("closed", 1, true) then return "connection closed" end
+    return "request failed"
+end
+
+function M.requestInMain(req, timeout, cancelled, trace)
+    if cancelled() then return nil, "cancelled" end
+    local started = socket.gettime()
+    local budget = math.min(timeout, 3)
+    local request = {}
+    for key, value in pairs(req) do request[key] = value end
+    request.redirect = false
+    if req.sink then
+        request.sink = function(chunk, err)
+            if chunk and socket.gettime() - started > budget then return nil, "timeout" end
+            return req.sink(chunk, err)
+        end
+    end
+    local original_timeout = http.TIMEOUT
+    http.TIMEOUT = budget
+    local ok, result, status, headers = pcall(http.request, request)
+    http.TIMEOUT = original_timeout
+    local outcome = ok and type(status) == "number" and status or classify(ok and status or nil)
+    trace(requestLabel(req), "main_stock_http", math.floor((socket.gettime() - started) * 1000 + 0.5), outcome)
+    if not ok then return nil, "HTTP request failed (main LuaSocket)" end
+    return result, status, headers
+end
+
+-- A connected socket's descriptor is inherited by KOReader's fork worker.
+-- The custom create callback prevents LuaSocket from issuing a second connect.
+local function onConnectedSocket(tcp, host, port)
+    local connection = {}
+    function connection:connect(request_host, request_port)
+        if request_host ~= host or tonumber(request_port) ~= port then
+            return nil, "unexpected socket target"
+        end
+        return 1
+    end
+    function connection:settimeout() return 1 end
+    for _, name in ipairs({"send", "receive", "close", "dirty", "getfd"}) do
+        connection[name] = function(_, ...) return tcp[name](tcp, ...) end
+    end
+    return connection
+end
+
+function M.request(req, timeout, run_worker, cancelled, trace)
+    local label = requestLabel(req)
+    local function elapsed(started)
+        return math.floor((socket.gettime() - started) * 1000 + 0.5)
+    end
+    if cancelled() then return nil, "cancelled" end
+
+    local tcp, host, port
+    if M.supports(req.url) then
+        local parsed = url.parse(req.url)
+        host, port = parsed.host, tonumber(parsed.port) or 80
+        local err
+        tcp, err = socket.tcp()
+        if not tcp then
+            trace(label, "main_tcp", 0, classify(err))
+            return nil, classify(err) .. " (main TCP)"
+        end
+        local connect_budget = math.min(2, timeout)
+        tcp:settimeout(connect_budget, "b")
+        tcp:settimeout(connect_budget, "t")
+        local started = socket.gettime()
+        local connected, err = tcp:connect(host, port)
+        trace(label, "main_tcp", elapsed(started), connected and "connected" or classify(err))
+        if not connected then
+            tcp:close()
+            return nil, classify(err) .. " (main TCP)"
+        end
+    end
+
+    next_request = next_request + 1
+    local path = string.format("%s/cache/grimmlink-http-%d-%d-%d.tmp",
+        DataStorage:getDataDir(), os.time(), math.floor(socket.gettime() * 1000) % 1000000, next_request)
+    local started = socket.gettime()
+    local completed, result = run_worker(function()
+        local protocol = req.url:match("^https://") and require("ssl.https") or http
+        protocol.TIMEOUT = timeout
+        local worker_req = {}
+        for k, v in pairs(req) do worker_req[k] = v end
+        if tcp then
+            tcp:settimeout(math.min(timeout, 8), "b")
+            tcp:settimeout(timeout, "t")
+            worker_req.create = function() return onConnectedSocket(tcp, host, port) end
+            worker_req.redirect = false
+        end
+        local file = io.open(path, "wb")
+        if not file then return { error = "response cache unavailable" } end
+        worker_req.sink = function(chunk, err)
+            if err then return nil, err end
+            if not chunk then return 1 end
+            local ok, write_err = file:write(chunk)
+            if not ok then return nil, write_err end
+            return 1
+        end
+        local call_ok, _, status, headers = pcall(protocol.request, worker_req)
+        local closed = file:close()
+        if not call_ok or not closed then return { error = "HTTP worker failed" } end
+        if type(status) ~= "number" then return { error = classify(status) } end
+        return { status = status, headers = headers }
+    end)
+    if tcp then tcp:close() end
+    local stage = tcp and "worker_http_inherited" or "worker_http"
+    local was_cancelled = cancelled()
+    local status = completed and result and result.status
+    local failure = (result and result.error)
+        or (not completed and "HTTP worker did not complete")
+        or "HTTP worker returned no result"
+    trace(label, stage, elapsed(started), was_cancelled and "cancelled" or status or failure)
+    if was_cancelled or not status then
+        os.remove(path)
+        return nil, was_cancelled and "cancelled" or (failure .. " (" .. stage .. ")")
+    end
+    local file = io.open(path, "rb")
+    if not file then
+        os.remove(path)
+        return nil, "response cache unavailable"
+    end
+    local err
+    if req.sink then
+        local delivered = 0
+        while not cancelled() do
+            local chunk, read_err = file:read(32 * 1024)
+            if not chunk then err = read_err; break end
+            local invoked, accepted, sink_err = pcall(req.sink, chunk)
+            if not invoked or not accepted then err = sink_err or "response write failed"; break end
+            delivered = delivered + #chunk
+            if delivered >= 256 * 1024 then
+                delivered = 0
+                coroutine.yield("continue")
+            end
+        end
+    end
+    file:close()
+    os.remove(path)
+    if cancelled() then return nil, "cancelled" end
+    if err then return nil, err end
+    if req.sink then req.sink(nil) end
+    return 1, result.status, result.headers
+end
+
+return M

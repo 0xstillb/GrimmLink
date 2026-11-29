@@ -192,6 +192,15 @@ function FileLogger:init()
     return true
 end
 
+function FileLogger:saveConnectionReport(report)
+    local path = self:getLogDir() .. "/grimmlink-connection.log"
+    local file = io.open(path, "w")
+    if not file then return nil end
+    local wrote = file:write(os.date("!%Y-%m-%dT%H:%M:%SZ"), "\n", report, "\n")
+    local closed = file:close()
+    if wrote and closed then return path end
+end
+
 function FileLogger:write(level, ...)
     local path = self:getLogPath()
     if not path or path == "" then

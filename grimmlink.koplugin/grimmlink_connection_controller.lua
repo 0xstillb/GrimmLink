@@ -3,6 +3,9 @@ local M = {}
 function M.install(Grimmlink, deps)
     deps = deps or {}
     local ConfirmBox = deps.ConfirmBox
+    local ButtonDialog = deps.ButtonDialog
+    local Device = deps.Device
+    local SocketHandoff = deps.SocketHandoff
     local InfoMessage = deps.InfoMessage
     local NetworkMgr = deps.NetworkMgr
     local UIManager = deps.UIManager
@@ -409,7 +412,81 @@ function Grimmlink:getTargetDisplayLabel(active_source)
     return self:getActiveSourceLabel(source)
 end
 
-function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fallback)
+function Grimmlink:getSocketHandoff(api, prefer_main)
+    if SocketHandoff and Device and type(Device.isAndroid) == "function" and Device:isAndroid()
+        and UIManager and type(UIManager.scheduleIn) == "function"
+        and (prefer_main or self:canRunAdapterTask())
+        and SocketHandoff.supports(api.server_url) then
+        return SocketHandoff
+    end
+end
+
+function Grimmlink:runSocketHandoffJob(execute, finish, trap_widget)
+    local queue = self._handoff_queue or {}
+    self._handoff_queue = queue
+    local cancelled = false
+    local worker_trap = {}
+    if trap_widget then
+        trap_widget.dismiss_callback = function()
+            cancelled = true
+            if worker_trap.dismiss_callback then worker_trap.dismiss_callback() end
+        end
+    end
+    queue[#queue + 1] = function(next_job)
+        local function finish_job(completed, result)
+            if trap_widget then trap_widget.dismiss_callback = nil end
+            -- Advance even when the request callback raises an error.
+            UIManager:scheduleIn(0.01, next_job)
+            return finish(completed, result)
+        end
+
+        local thread = coroutine.create(function()
+            return execute(function(work)
+                return coroutine.yield(work)
+            end, function() return cancelled end)
+        end)
+        local function step(...)
+            local ok, result = coroutine.resume(thread, ...)
+            if ok and coroutine.status(thread) ~= "dead" then
+                if type(result) == "function" then
+                    if cancelled then
+                        UIManager:scheduleIn(0.01, function() step(false) end)
+                    else
+                        local delivered = false
+                        local function worker_done(...)
+                            if delivered then return end
+                            delivered = true
+                            worker_trap.dismiss_callback = nil
+                            step(...)
+                        end
+                        local launched = pcall(self.runAdapterTask, self, result, worker_done, worker_trap)
+                        if not launched and not delivered then
+                            worker_done(false, {error = "HTTP worker launch failed"})
+                        end
+                    end
+                else
+                    UIManager:scheduleIn(0.01, step)
+                end
+                return
+            end
+            return finish_job(not cancelled, ok and result or nil)
+        end
+        self:runAfterUiSettles(function()
+            if cancelled then return finish_job(false) end
+            step()
+        end)
+    end
+    if #queue == 1 then
+        local function advance()
+            table.remove(queue, 1)
+            if queue[1] then queue[1](advance) end
+        end
+        queue[1](advance)
+    end
+    return true
+end
+
+function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fallback, prefer_main)
     local api = self.api
     local worker_api = setmetatable({}, getmetatable(api))
     for key, value in pairs(api) do
@@ -421,17 +498,57 @@ function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fall
     local server_url, remote_url = self.server_url, self.remote_url
     local username, password = self.username, self.password
     local original_token = api.session_token
-    return self:runAdapterTask(function()
+    local transport = self:getSocketHandoff(worker_api, prefer_main)
+    local trace = {}
+    local function routeStillCurrent()
+        return self.api == api and api.server_url == worker_api.server_url
+            and self.server_url == server_url and self.remote_url == remote_url
+            and self.username == username and self.password == password
+    end
+    local function execute(run_worker, cancelled)
+        if transport then
+            -- The previous queued job may have created or cleared this session.
+            if api.server_url == worker_api.server_url then
+                original_token = api.session_token
+                worker_api.session_token = original_token
+                worker_api.session_expires_at = api.session_expires_at
+            end
+            worker_api.request_transport = function(req, timeout)
+                if not routeStillCurrent() then
+                    return nil, "connection settings changed"
+                end
+                local function record(label, stage, ms, result)
+                    if #trace >= 20 then table.remove(trace, 1) end
+                    local line = string.format("%s / %s / %dms / %s", label, stage, ms, tostring(result))
+                    trace[#trace + 1] = line
+                    self:logDbg("GrimmLink transport:", line)
+                end
+                if prefer_main and (not transport.supports or transport.supports(req.url)) then
+                    -- Let the loading message and input loop run before every socket call.
+                    coroutine.yield("continue")
+                    if not routeStillCurrent() then
+                        return nil, "connection settings changed"
+                    end
+                    return transport.requestInMain(req, timeout, cancelled, record)
+                end
+                return transport.request(req, timeout, run_worker, cancelled, record)
+            end
+        end
         local success, response, code, details = request(worker_api)
         if not success then response = safeToString(response) end
+        if transport then
+            details = details or {}
+            details.handoff_trace = trace
+            details.main_http = prefer_main == true
+        end
         return {
             success = success, response = response, code = code, details = details,
             session_token = worker_api.session_token, session_expires_at = worker_api.session_expires_at,
             session_cleared = original_token ~= nil and worker_api.session_token == nil,
         }
-    end, function(completed, result)
-        if not completed or self.api ~= api or self.server_url ~= server_url or self.remote_url ~= remote_url
-            or self.username ~= username or self.password ~= password or api.server_url ~= worker_api.server_url then
+    end
+    local function finish(completed, result)
+        if not completed or not routeStillCurrent() then
             return on_done(nil)
         end
         if not result then
@@ -443,7 +560,33 @@ function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fall
             api.session_expires_at = result.session_expires_at
         end
         return on_done(result.success, result.response, result.code, result.details)
-    end, trap_widget)
+    end
+    if transport then return self:runSocketHandoffJob(execute, finish, trap_widget) end
+    return self:runAdapterTask(execute, finish, trap_widget)
+end
+
+local function buildShareableConnectionReport(success, elapsed, source, code, details, category)
+    local known_route = source == "local" or source == "remote" or source == "fallback"
+    local route = known_route and source or "unknown"
+    details = details or {}
+    local lines = {
+        "GrimmLink connection test",
+        "Result: " .. (success and "success" or "failed"),
+        "Route: " .. route,
+        "Duration: " .. tostring(elapsed) .. "s",
+    }
+    if details.handoff_trace then
+        lines[#lines + 1] = "Transport: " .. (details.main_http and "Main LuaSocket" or "Socket handoff")
+    end
+    if details.connection_stage == "session_check" or details.connection_stage == "session_create" then
+        lines[#lines + 1] = "Step: " .. details.connection_stage
+    end
+    if type(code) == "number" then lines[#lines + 1] = "HTTP status: " .. code end
+    if type(category) == "string" and category:match("^[a-z0-9_]+$") then
+        lines[#lines + 1] = "Failure: " .. category
+    end
+    for _, trace in ipairs(details.handoff_trace or {}) do lines[#lines + 1] = trace end
+    return table.concat(lines, "\n")
 end
 
 function Grimmlink:testConnection(diagnostics_mode)
@@ -453,12 +596,14 @@ function Grimmlink:testConnection(diagnostics_mode)
     end
 
     if not self:isOnline() then
-        self:showMessage(_("No network connection"), 3)
+        self:showConnectionReport(_("No network connection"), nil, 3,
+            buildShareableConnectionReport(false, 0, self.active_url_source, nil, nil, "no_wifi"))
         return false
     end
 
     if not self:refreshApiClient(true) then
-        self:showMessage(_("Connection failed:\nAPI client not available"), 4)
+        self:showConnectionReport(_("Connection failed:\nAPI client not available"), nil, 4,
+            buildShareableConnectionReport(false, 0, self.active_url_source, nil, nil, "api_unavailable"))
         return false
     end
 
@@ -483,7 +628,44 @@ function Grimmlink:testConnection(diagnostics_mode)
         if success == nil then return false end
         return self:reportConnectionTest(show_diagnostics, tested_url, current_ssid, active_source,
             route_reason, started_at, success, response, code, details)
-    end, loading_widget, true)
+    end, loading_widget, true, true)
+end
+
+function Grimmlink:showConnectionReport(text, details, timeout, report)
+    local trace = details and details.handoff_trace
+    local log = self.file_logger
+    local can_save = report and log and type(log.saveConnectionReport) == "function"
+    local function save()
+        if can_save then return log:saveConnectionReport(report) end
+    end
+    local path = save()
+    if path then
+        text = text .. "\n\n" .. T(_("Log saved to: %1"), path)
+    elseif can_save then
+        text = text .. "\n\n" .. _("Could not save connection log")
+    end
+    if not ButtonDialog or (not trace and not can_save) then
+        return self:showMessage(text, timeout)
+    end
+    if trace and #trace > 0 then text = text .. "\n\n" .. table.concat(trace, "\n") end
+    local dialog
+    local buttons = {}
+    if can_save then
+        buttons[#buttons + 1] = {
+            text = _("Save log"),
+            callback = function()
+                local saved_path = save()
+                if saved_path then
+                    self:showMessage(T(_("Saved to %1"), saved_path), 5)
+                else
+                    self:showMessage(_("Could not save connection log"), 4)
+                end
+            end,
+        }
+    end
+    buttons[#buttons + 1] = { text = _("Close"), callback = function() UIManager:close(dialog) end }
+    dialog = ButtonDialog:new{ title = text, buttons = {buttons} }
+    UIManager:show(dialog)
 end
 
 function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ssid, active_source,
@@ -503,6 +685,9 @@ function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ss
             T(_("Active server: %1"), self:getTargetDisplayLabel(active_source)),
             T(_("Duration: %1s"), tostring(elapsed_seconds)),
         }
+        if details and details.handoff_trace then
+            lines[#lines + 1] = details.main_http and _("Transport: Main LuaSocket") or _("Transport: Socket handoff")
+        end
         if show_diagnostics then
             lines[#lines + 1] = T(_("Step: %1"), stage_label)
             if details and details.request_elapsed_ms then
@@ -515,7 +700,8 @@ function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ss
         if active_source == "remote" or active_source == "fallback" then
             lines[#lines + 1] = _("Using Remote URL.")
         end
-        self:showMessage(table.concat(lines, "\n"), 6)
+        self:showConnectionReport(table.concat(lines, "\n"), details, 6,
+            buildShareableConnectionReport(true, elapsed_seconds, active_source, code, details))
         return true
     end
 
@@ -537,7 +723,8 @@ function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ss
     self.last_connection_error_message_safe = diagnosed.safe_error
 
     if diagnosed.category == "no_wifi" then
-        self:showMessage(_("No network connection"), 3)
+        self:showConnectionReport(_("No network connection"), details, 3,
+            buildShareableConnectionReport(false, elapsed_seconds, active_source, code, details, diagnosed.category))
         return false
     end
 
@@ -547,6 +734,9 @@ function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ss
         T(_("Active server: %1"), self:getTargetDisplayLabel(active_source)),
         T(_("Duration: %1s"), tostring(elapsed_seconds)),
     }
+    if details and details.handoff_trace then
+        lines[#lines + 1] = details.main_http and _("Transport: Main LuaSocket") or _("Transport: Socket handoff")
+    end
     if show_diagnostics then
         lines[#lines + 1] = T(_("Step: %1"), stage_label)
         if code then lines[#lines + 1] = T(_("HTTP status: %1"), tostring(code)) end
@@ -586,7 +776,8 @@ function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ss
             lines[#lines + 1] = T(_("Details: %1"), diagnosed.safe_error)
         end
     end
-    self:showMessage(table.concat(lines, "\n"), 8)
+    self:showConnectionReport(table.concat(lines, "\n"), details, 8,
+        buildShareableConnectionReport(false, elapsed_seconds, active_source, code, details, diagnosed.category))
     return false
 end
 

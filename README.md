@@ -314,15 +314,21 @@ Open the GrimmLink settings menu and configure the connection to your GrimmLink 
 
 `Test Connection` reuses the current Adapter session for a read-only
 authenticated request. If it has no usable session or the Adapter rejects the
-token as expired, it requests a new session. Both steps run in the background.
-Diagnostics identifies the step that ran and checks `/healthcheck` separately
-when the authenticated request fails without an HTTP response. If both requests
-time out, it also checks direct TCP reachability and reports whether KOReader's
-HTTP proxy is enabled, helping distinguish Adapter delays from device network
-routing problems.
+token as expired, it requests a new session. Diagnostics identifies the step
+that ran and checks `/healthcheck` separately when the authenticated request
+fails without an HTTP response. The worker transport can also check direct TCP
+reachability if both requests time out.
+
+For direct IPv4 HTTP on Android, Test Connection and remote progress pulls
+use LuaSocket in the main KOReader process with a socket timeout of up to
+three seconds. The UI processes input between requests. Shelf Sync opens the
+TCP connection in KOReader and uses a worker for the HTTP exchange and long
+transfers. Other routes use the existing worker transport when available.
+Each completed connection test saves the latest result to
+`grimmlink-connection.log` in KOReader's data folder and displays the path.
 
 When Auto pull on open is enabled, GrimmLink checks remote progress by content
-hash in the background each time a tracked book opens while online.
+hash each time a tracked book opens while online.
 A newer or conflicting remote position opens the progress dialog.
 From the reader menu, **Pull Remote Progress** also offers the remote position
 when the local position is newer. Pulls for the same open book share an active

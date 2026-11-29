@@ -3,6 +3,7 @@ local M = {}
 function M.install(Grimmlink, deps)
     deps = deps or {}
     local ButtonDialog = deps.ButtonDialog
+    local InfoMessage = deps.InfoMessage
     local UIManager = deps.UIManager
     local bit = deps.bit
     local json = deps.json
@@ -1144,9 +1145,15 @@ function Grimmlink:startProgressPull(context, manual, on_done)
     local timeout = math.max(tonumber(self.api.timeout) or 25, 10)
     local pending = { manual = manual, on_done = on_done }
     session.progress_pull = pending
+    local loading_widget
+    if manual and InfoMessage and UIManager and self:getSocketHandoff(self.api, true) then
+        loading_widget = InfoMessage:new{ text = _("Pulling remote progress..."), timeout = 30 }
+        UIManager:show(loading_widget)
+    end
     self:runAdapterRequest(function(api)
         return api:getProgress(context.file_hash, timeout)
     end, function(success, response, code)
+        if loading_widget then UIManager:close(loading_widget) end
         if session.progress_pull ~= pending then
             return
         end
@@ -1170,7 +1177,7 @@ function Grimmlink:startProgressPull(context, manual, on_done)
         if pending.on_done then
             pending.on_done()
         end
-    end)
+    end, loading_widget, false, true)
     return true
 end
 
