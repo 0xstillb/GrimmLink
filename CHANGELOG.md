@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use the KOReader Android native HTTP bridge for Adapter requests when available.
+
 # [v3.0.3]
 
 - Restore R4 PDF Book Information lookup, including Android storage aliases and preference for shelf entries with series metadata.

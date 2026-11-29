@@ -6,6 +6,7 @@ local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local ConfirmBox = require("ui/widget/confirmbox")
 local ButtonDialog = require("ui/widget/buttondialog")
 local NetworkMgr = require("ui/network/manager")
+local Device = require("device")
 local logger = require("logger")
 local json = require("json")
 local bit = require("bit")
@@ -54,6 +55,7 @@ local TrackingController = _glRequire("grimmlink_tracking_controller")
 local MagicShelfController = _glRequire("grimmlink_magic_shelf_controller")
 local FileManagerActions = _glRequire("grimmlink_filemanager_actions")
 local ConnectionController = _glRequire("grimmlink_connection_controller")
+local _ok_reader_http, ReaderHttp = pcall(require, "grimmlink_reader_http")
 local SettingsController = _glRequire("grimmlink_settings_controller")
 local MenuBuilder = _glRequire("grimmlink_menu_builder")
 local LifecycleController = _glRequire("grimmlink_lifecycle_controller")
@@ -769,6 +771,8 @@ if SettingsController and type(SettingsController.install) == "function" then
 end
 if ConnectionController and type(ConnectionController.install) == "function" then
     ConnectionController.install(Grimmlink, {
+        Device = Device,
+        ReaderHttp = _ok_reader_http and ReaderHttp or nil,
         ConfirmBox = ConfirmBox,
         InfoMessage = InfoMessage,
         NetworkMgr = NetworkMgr,

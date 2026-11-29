@@ -18,7 +18,14 @@ package.loaded["grimmlink_tracking_controller"] = nil
 package.loaded["datastorage"] = nil
 package.loaded["json"] = nil
 package.loaded["logger"] = nil
+local reader_http_stub = {
+    supports = function(address) return address == "http://192.168.1.116:8085" end,
+}
+local original_reader_http = package.loaded["grimmlink_reader_http"]
+package.loaded["grimmlink_reader_http"] = reader_http_stub
 local Grimmlink = require("main")
+package.loaded["grimmlink_reader_http"] = original_reader_http
+local Device = require("device")
 local UIManager = require("ui/uimanager")
 local json = require("json")
 local NetworkMgr = require("ui/network/manager")
@@ -3357,6 +3364,51 @@ describe("GrimmLink helper methods", function()
         assert.are.equal("adapter-token", plugin.api.session_token)
         assert.are.equal("success", plugin.last_connection_test_result)
         assert.is_false(plugin._connection_test_running)
+    end)
+
+    it("selects the reader transport through main's Android device wiring", function()
+        local plugin = newPlugin()
+        local api = { server_url = "http://192.168.1.116:8085" }
+        local original_is_android = Device.isAndroid
+        Device.isAndroid = function() return true end
+        local selected = plugin:getReaderHttpTransport(api)
+        api.fallback_url = "https://remote.example.com"
+        local incompatible = plugin:getReaderHttpTransport(api)
+        Device.isAndroid = original_is_android
+        assert.are.equal(reader_http_stub, selected)
+        assert.is_nil(incompatible)
+    end)
+
+    it("resumes a reader-process Adapter request through the UI scheduler", function()
+        local plugin = newPlugin()
+        local scheduled
+        plugin.runAfterUiSettles = function(_, step) scheduled = step end
+        plugin.getReaderHttpTransport = function()
+            return { request = function(_, _, cancelled)
+                coroutine.yield()
+                assert.is_false(cancelled())
+                return 1, 200
+            end }
+        end
+        plugin.runAdapterTask = function() error("unexpected worker") end
+        local widget = {}
+        local called = false
+        assert.is_true(plugin:runAdapterRequest(function(api)
+            local _, code = api.reader_http({}, 3)
+            api.session_token = "new-token"
+            return true, {}, code, {}
+        end, function(ok, _, code, details)
+            called = true
+            assert.is_true(ok)
+            assert.are.equal(200, code)
+            assert.is_true(details.reader_transport)
+        end, widget))
+        assert.is_false(called)
+        assert.is_function(widget.dismiss_callback)
+        scheduled()
+        assert.is_true(called)
+        assert.is_nil(widget.dismiss_callback)
+        assert.are.equal("new-token", plugin.api.session_token)
     end)
 
     it("shows the Adapter's auth error after a background connection test", function()

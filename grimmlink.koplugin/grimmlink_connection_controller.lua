@@ -6,6 +6,8 @@ function M.install(Grimmlink, deps)
     local InfoMessage = deps.InfoMessage
     local NetworkMgr = deps.NetworkMgr
     local UIManager = deps.UIManager
+    local Device = deps.Device
+    local ReaderHttp = deps.ReaderHttp
     local _ = deps._
     local T = deps.T
     local formatUrlForDisplay = deps.formatUrlForDisplay
@@ -409,6 +411,13 @@ function Grimmlink:getTargetDisplayLabel(active_source)
     return self:getActiveSourceLabel(source)
 end
 
+function Grimmlink:getReaderHttpTransport(api)
+    if not Device or type(Device.isAndroid) ~= "function" or not Device:isAndroid()
+        or not UIManager or type(UIManager.scheduleIn) ~= "function" then return end
+    if ReaderHttp and ReaderHttp.supports(api.server_url)
+        and (not api.fallback_url or ReaderHttp.supports(api.fallback_url)) then return ReaderHttp end
+end
+
 function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fallback)
     local api = self.api
     local worker_api = setmetatable({}, getmetatable(api))
@@ -421,15 +430,18 @@ function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fall
     local server_url, remote_url = self.server_url, self.remote_url
     local username, password = self.username, self.password
     local original_token = api.session_token
-    return self:runAdapterTask(function()
+    local transport = self:getReaderHttpTransport(worker_api)
+    local function execute()
         local success, response, code, details = request(worker_api)
         if not success then response = safeToString(response) end
+        if transport and type(details) == "table" then details.reader_transport = true end
         return {
             success = success, response = response, code = code, details = details,
             session_token = worker_api.session_token, session_expires_at = worker_api.session_expires_at,
             session_cleared = original_token ~= nil and worker_api.session_token == nil,
         }
-    end, function(completed, result)
+    end
+    local function finish(completed, result)
         if not completed or self.api ~= api or self.server_url ~= server_url or self.remote_url ~= remote_url
             or self.username ~= username or self.password ~= password or api.server_url ~= worker_api.server_url then
             return on_done(nil)
@@ -443,7 +455,26 @@ function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fall
             api.session_expires_at = result.session_expires_at
         end
         return on_done(result.success, result.response, result.code, result.details)
-    end, trap_widget)
+    end
+    if not transport then return self:runAdapterTask(execute, finish, trap_widget) end
+
+    local cancelled = false
+    if trap_widget then trap_widget.dismiss_callback = function() cancelled = true end end
+    worker_api.reader_http = function(req, timeout)
+        return transport.request(req, timeout, function() return cancelled end)
+    end
+    local thread = coroutine.create(execute)
+    local function step()
+        local ok, result = coroutine.resume(thread)
+        if ok and coroutine.status(thread) ~= "dead" then
+            UIManager:scheduleIn(0.025, step)
+            return
+        end
+        if trap_widget then trap_widget.dismiss_callback = nil end
+        return finish(not cancelled, ok and result or nil)
+    end
+    self:runAfterUiSettles(step)
+    return true
 end
 
 function Grimmlink:testConnection(diagnostics_mode)
@@ -505,6 +536,9 @@ function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ss
         }
         if show_diagnostics then
             lines[#lines + 1] = T(_("Step: %1"), stage_label)
+            if details and details.reader_transport then
+                lines[#lines + 1] = _("Transport: Android native HTTP")
+            end
             if details and details.request_elapsed_ms then
                 lines[#lines + 1] = T(_("Request time: %1ms"), tostring(details.request_elapsed_ms))
             end
@@ -549,6 +583,7 @@ function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ss
     }
     if show_diagnostics then
         lines[#lines + 1] = T(_("Step: %1"), stage_label)
+        if details and details.reader_transport then lines[#lines + 1] = _("Transport: Android native HTTP") end
         if code then lines[#lines + 1] = T(_("HTTP status: %1"), tostring(code)) end
         if details and details.adapter_health_ok ~= nil then
             local health_label = details.adapter_health_ok and _("reachable") or _("unexpected or missing response")

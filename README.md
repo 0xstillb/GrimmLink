@@ -321,6 +321,10 @@ time out, it also checks direct TCP reachability and reports whether KOReader's
 HTTP proxy is enabled, helping distinguish Adapter delays from device network
 routing problems.
 
+On KOReader Android builds with the native HTTP bridge, the Adapter request
+runner uses Android HTTP outside the Lua event loop. This includes connection
+checks, shelf requests, and progress pulls.
+
 When Auto pull on open is enabled, GrimmLink checks remote progress by content
 hash in the background each time a tracked book opens while online.
 A newer or conflicting remote position opens the progress dialog.
