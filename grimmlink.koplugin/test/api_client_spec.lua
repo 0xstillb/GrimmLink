@@ -679,6 +679,52 @@ describe("GrimmLink API client", function()
         assert.are.equal("POST", calls[1][1])
     end)
 
+    it("does not create another session when a data request gets an upstream 401", function()
+        client.session_token = "existing-session"
+        local methods = {}
+        client._performRequest = function(_, _, method)
+            methods[#methods + 1] = method
+            return { success = false, code = 401, response = "Upstream authentication failed." }
+        end
+        local ok, code, message = client:request("GET", "/api/grimmlink/v2/progress/hash")
+        assert.is_false(ok)
+        assert.are.equal(401, code)
+        assert.are.equal("Upstream authentication failed.", message)
+        assert.same({"GET"}, methods)
+        assert.are.equal("existing-session", client.session_token)
+    end)
+
+    it("renews a rejected Adapter session once before retrying the request", function()
+        client.session_token = "expired-session"
+        local requests = {}
+        client._performRequest = function(api, _, method)
+            requests[#requests + 1] = {method, api.session_token}
+            if method == "POST" then
+                return { success = true, code = 200, response = { accessToken = "renewed-session" } }
+            end
+            if api.session_token == "renewed-session" then
+                return { success = true, code = 200, response = {} }
+            end
+            return { success = false, code = 401, response = "Adapter session is invalid or expired." }
+        end
+        assert.is_true(client:request("GET", "/api/grimmlink/v2/progress/hash"))
+        assert.same({{"GET", "expired-session"}, {"POST"}, {"GET", "renewed-session"}}, requests)
+    end)
+
+    it("returns a transport failure before running Local health diagnostics when another route is available", function()
+        client.session_token = nil
+        local calls = {}
+        client._performRequest = function(_, _, _, path)
+            calls[#calls + 1] = path
+            return { success = false, response = "timeout", transport_error = true, elapsed_ms = 2000 }
+        end
+        local ok, _, code, details = client:checkConnection(30, 12, true)
+        assert.is_false(ok)
+        assert.is_nil(code)
+        assert.is_true(details.transport_error)
+        assert.same({"/api/grimmlink/v2/auth/session"}, calls)
+    end)
+
     it("reports a slow session probe even if the Adapter health endpoint is reachable", function()
         client.session_token = "existing-session"
         local calls = {}

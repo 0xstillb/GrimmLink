@@ -5,6 +5,7 @@ local url = require("socket.url")
 
 local M = {}
 local next_request = 0
+local MAX_CONTROL_RESPONSE_BYTES = 256 * 1024
 
 function M.supports(address)
     local parsed = type(address) == "string" and url.parse(address)
@@ -16,7 +17,7 @@ end
 local function requestLabel(req)
     local path = (url.parse(req.url) or {}).path
     if path == "/healthcheck" then return "adapter_health" end
-    if path == "/api/grimmlink/v2/auth/session" then return "session_create" end
+    if path and path:match("/api/grimmlink/v2/auth/session$") then return "session_create" end
     if path == "/api/grimmlink/v2/books/read-statuses" then return "session_check" end
     return req.method == "GET" and "adapter_read" or "adapter_write"
 end
@@ -70,7 +71,7 @@ local function onConnectedSocket(tcp, host, port)
     return connection
 end
 
-function M.request(req, timeout, run_worker, cancelled, trace)
+function M.request(req, timeout, run_worker, cancelled, trace, interactive)
     local label = requestLabel(req)
     local function elapsed(started)
         return math.floor((socket.gettime() - started) * 1000 + 0.5)
@@ -85,7 +86,7 @@ function M.request(req, timeout, run_worker, cancelled, trace)
         tcp, err = socket.tcp()
         if not tcp then
             trace(label, "main_tcp", 0, classify(err))
-            return nil, classify(err) .. " (main TCP)"
+            return nil, classify(err) .. " (main TCP)", nil, true
         end
         local connect_budget = math.min(2, timeout)
         tcp:settimeout(connect_budget, "b")
@@ -95,13 +96,18 @@ function M.request(req, timeout, run_worker, cancelled, trace)
         trace(label, "main_tcp", elapsed(started), connected and "connected" or classify(err))
         if not connected then
             tcp:close()
-            return nil, classify(err) .. " (main TCP)"
+            return nil, classify(err) .. " (main TCP)", nil, true
         end
     end
 
-    next_request = next_request + 1
-    local path = string.format("%s/cache/grimmlink-http-%d-%d-%d.tmp",
-        DataStorage:getDataDir(), os.time(), math.floor(socket.gettime() * 1000) % 1000000, next_request)
+    -- Session tokens and small control responses travel through the worker pipe.
+    -- Keep the file path for bulk transfers to avoid holding book data in memory.
+    local path
+    if not interactive and label ~= "session_create" then
+        next_request = next_request + 1
+        path = string.format("%s/cache/grimmlink-http-%d-%d-%d.tmp",
+            DataStorage:getDataDir(), os.time(), math.floor(socket.gettime() * 1000) % 1000000, next_request)
+    end
     local started = socket.gettime()
     local completed, result = run_worker(function()
         local protocol = req.url:match("^https://") and require("ssl.https") or http
@@ -109,25 +115,39 @@ function M.request(req, timeout, run_worker, cancelled, trace)
         local worker_req = {}
         for k, v in pairs(req) do worker_req[k] = v end
         if tcp then
-            tcp:settimeout(math.min(timeout, 8), "b")
+            tcp:settimeout(math.min(timeout, interactive and 15 or 8), "b")
             tcp:settimeout(timeout, "t")
             worker_req.create = function() return onConnectedSocket(tcp, host, port) end
             worker_req.redirect = false
         end
-        local file = io.open(path, "wb")
-        if not file then return { error = "response cache unavailable" } end
+        local file
+        if path then
+            file = io.open(path, "wb")
+            if not file then return { error = "response cache unavailable" } end
+        end
+        local chunks, bytes, too_large = {}, 0, false
         worker_req.sink = function(chunk, err)
             if err then return nil, err end
             if not chunk then return 1 end
-            local ok, write_err = file:write(chunk)
-            if not ok then return nil, write_err end
+            if file then
+                local ok, write_err = file:write(chunk)
+                if not ok then return nil, write_err end
+                return 1
+            end
+            bytes = bytes + #chunk
+            if bytes > MAX_CONTROL_RESPONSE_BYTES then
+                too_large = true
+                return nil, "control response too large"
+            end
+            chunks[#chunks + 1] = chunk
             return 1
         end
         local call_ok, _, status, headers = pcall(protocol.request, worker_req)
-        local closed = file:close()
+        local closed = not file or file:close()
+        if too_large then return { error = "control response too large" } end
         if not call_ok or not closed then return { error = "HTTP worker failed" } end
         if type(status) ~= "number" then return { error = classify(status) } end
-        return { status = status, headers = headers }
+        return { status = status, headers = headers, body = not file and table.concat(chunks) or nil }
     end)
     if tcp then tcp:close() end
     local stage = tcp and "worker_http_inherited" or "worker_http"
@@ -138,8 +158,21 @@ function M.request(req, timeout, run_worker, cancelled, trace)
         or "HTTP worker returned no result"
     trace(label, stage, elapsed(started), was_cancelled and "cancelled" or status or failure)
     if was_cancelled or not status then
-        os.remove(path)
-        return nil, was_cancelled and "cancelled" or (failure .. " (" .. stage .. ")")
+        if path then os.remove(path) end
+        return nil, was_cancelled and "cancelled" or (failure .. " (" .. stage .. ")"), nil,
+            not was_cancelled and failure == "HTTP worker launch failed"
+    end
+    if not path then
+        local body = result.body
+        if type(body) ~= "string" then return nil, "missing HTTP worker response" end
+        if req.sink then
+            if #body > 0 then
+                local invoked, accepted, sink_err = pcall(req.sink, body)
+                if not invoked or not accepted then return nil, sink_err or "response write failed" end
+            end
+            req.sink(nil)
+        end
+        return 1, result.status, result.headers
     end
     local file = io.open(path, "rb")
     if not file then

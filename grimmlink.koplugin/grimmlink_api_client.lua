@@ -70,6 +70,8 @@ function APIClient:init(server_url, username, password, debug_logging)
         self.server_url = self.server_url:sub(1, -2)
     end
     if old_url ~= self.server_url or old_user ~= self.username or old_password ~= self.password then
+        self.session_context_revision = (self.session_context_revision or 0) + 1
+        self._last_auth_attempt = nil
         self.session_token = nil
         self.session_expires_at = nil
     end
@@ -311,6 +313,11 @@ function APIClient:hasActiveSession()
         and (not self.session_expires_at or os.time() < self.session_expires_at - 60)
 end
 
+local function adapterSessionRejected(result)
+    return result.code == 401 and (result.response == "Adapter session is invalid or expired."
+        or result.response == "Adapter bearer token required.")
+end
+
 function APIClient:request(method, path, body, extra_headers, timeout_sec)
     if not self.server_url or self.server_url == "" then
         return false, nil, "Server URL not configured", nil, {
@@ -331,7 +338,7 @@ function APIClient:request(method, path, body, extra_headers, timeout_sec)
     end
 
     local primary = self:_performRequest(self.server_url, method, path, body, extra_headers, timeout_sec)
-    if path ~= session_path and primary.code == 401 then
+    if path ~= session_path and adapterSessionRejected(primary) then
         self.session_token = nil
         self.session_expires_at = nil
         local authenticated, message, auth_code = self:testAuth(timeout_sec)
@@ -348,6 +355,7 @@ function APIClient:request(method, path, body, extra_headers, timeout_sec)
         fallback_attempted = false,
         fallback_success = false,
         elapsed_ms = primary.elapsed_ms,
+        transport_error = primary.transport_error,
     }
 
     if primary.transport_error and self.fallback_url and self.fallback_url ~= "" and self.fallback_url ~= self.server_url then
@@ -365,6 +373,7 @@ function APIClient:request(method, path, body, extra_headers, timeout_sec)
         local fallback = self:_performRequest(self.fallback_url, method, path, body, extra_headers, fallback_timeout)
         details.used_url = fallback.url
         details.used_fallback = true
+        details.transport_error = fallback.transport_error
         details.fallback_success = not fallback.transport_error
         details.fallback_http_code = fallback.code
         details.fallback_error = fallback.response
@@ -435,11 +444,10 @@ function APIClient:_probeDirectTcp(timeout_sec)
     }
 end
 
-function APIClient:checkConnection(auth_timeout, probe_timeout)
+function APIClient:checkConnection(auth_timeout, probe_timeout, defer_transport_diagnostics)
     local function connectionFailure(message, code, details, request_elapsed_ms)
         details.request_elapsed_ms = request_elapsed_ms
-        if not code then
-            local health_started = _ok_socket and socket.gettime and socket.gettime() or os.time()
+        if not code and not (defer_transport_diagnostics and details.transport_error) then
             local health = self:_performRequest(self.server_url, "GET", "/healthcheck", nil, nil, 2, true)
             details.adapter_health_code = health.code
             details.adapter_health_ok = health.success and type(health.response) == "table" and health.response.status == "ok"
@@ -457,7 +465,10 @@ function APIClient:checkConnection(auth_timeout, probe_timeout)
     if self:hasActiveSession() then
         -- Adapter V2 protects this small, read-only response with its Reader credentials dependency.
         local probe = self:_performRequest(self.server_url, "GET", self:_apiPath("/books/read-statuses"), nil, nil, probe_timeout)
-        local details = { connection_stage = "session_check", request_elapsed_ms = probe.elapsed_ms }
+        local details = {
+            connection_stage = "session_check", request_elapsed_ms = probe.elapsed_ms,
+            transport_error = probe.transport_error,
+        }
         if probe.success then
             local response = probe.response
             if type(response) == "table" and type(response.statuses) == "table" and #response.statuses > 0 then
@@ -465,7 +476,7 @@ function APIClient:checkConnection(auth_timeout, probe_timeout)
             end
             return false, "Invalid Adapter read-status response", probe.code, details
         end
-        if probe.code ~= 401 or probe.response ~= "Adapter session is invalid or expired." then
+        if not adapterSessionRejected(probe) then
             return connectionFailure(probe.response, probe.code, details, probe.elapsed_ms)
         end
         self.session_token = nil

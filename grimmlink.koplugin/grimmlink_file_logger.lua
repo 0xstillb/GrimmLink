@@ -201,6 +201,20 @@ function FileLogger:saveConnectionReport(report)
     if wrote and closed then return path end
 end
 
+function FileLogger:saveSyncReport(report)
+    local path = self:getLogDir() .. "/grimmlink-sync.log"
+    local limit = self.max_sync_bytes or 32 * 1024
+    local stamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    local entry = (stamp .. "\n" .. report):sub(1, limit - 2) .. "\n\n"
+    local size = fileSize(path)
+    local mode = size + #entry > limit and "wb" or "ab"
+    local file = io.open(path, mode)
+    if not file then return nil end
+    local wrote = file:write(entry)
+    local closed = file:close()
+    if wrote and closed then return path end
+end
+
 function FileLogger:write(level, ...)
     local path = self:getLogPath()
     if not path or path == "" then

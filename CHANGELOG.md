@@ -1,6 +1,23 @@
 # Changelog
 
-## ## Unreleased
+## Unreleased
+
+# [v3.0.5]
+
+- Reuse a newly issued Adapter session even when the following request fails. Android Local requests already in the queue share a sign-in attempt.
+- Wait for connection tests and progress responses in a worker on Android Local HTTP, with a short main-process fallback if the HTTP request could not start.
+
+- Keep Adapter login and progress responses in memory when handed back by the Android HTTP worker.
+- Show when a manual progress pull is waiting, already in sync, or ready to retry after a timeout.
+
+- Save recent Pull Progress and Shelf Sync request timings to `grimmlink-sync.log`.
+- Renew a live Adapter session only when the Adapter reports that it is missing or invalid.
+
+- Try the configured Remote URL in the same connection test when Local cannot be reached.
+
+- Jump to the exact PDF page on Use Remote, including positions one page from the current page.
+
+- Apply PDF progress after dismissing the dialog and verify the visible page before saving the local position.
 
 # [v3.0.4]
 
@@ -9,7 +26,7 @@
 - Save the latest connection test to a shareable `grimmlink-connection.log` with request steps and timings. The log omits credentials, tokens, server URLs, and response bodies.
 - Keep synced PDF series, series index, and language in Book Information and refresh SimpleUI Library after Shelf Sync.
 
-v3.0.3]
+# [v3.0.3]
 
 - Restore R4 PDF Book Information lookup, including Android storage aliases and preference for shelf entries with series metadata.
 - Refresh SimpleUI after shelf changes and apply synced metadata after cover extraction, including when manually resyncing existing books.
