@@ -1,6 +1,6 @@
 return {
-    version = "v3.0.2",
+    version = "v3.0.3",
     version_type = "release",
-    git_commit = "cb7b983",
-    build_date = "2026-11-29T13:53:51+07:00",
+    git_commit = "084b9ff",
+    build_date = "2026-11-29T14:18:06+07:00",
 }
