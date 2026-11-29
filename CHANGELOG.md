@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+# [v3.0.3]
+
+- Restore R4 PDF Book Information lookup, including Android storage aliases and preference for shelf entries with series metadata.
+- Refresh SimpleUI after shelf changes and apply synced metadata after cover extraction, including when manually resyncing existing books.
+- Fetch progress in the background on open and from the reader menu. Share active pulls within a reading session and discard results after the book closes.
+- Offer the remote position on manual pull when it differs and the local position is newer.
+
 # [v3.0.2]
 
 - Show synced series, series index, and language in PDF Book Information, including books already downloaded when their shelf is synced again.

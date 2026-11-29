@@ -1864,8 +1864,11 @@ function Database:getShelfSyncEntry(book_id, shelf_id, shelf_type)
     return firstRow(stmt, mapShelfEntry)
 end
 
-function Database:getShelfSyncEntryByLocalPath(local_path)
-    local stmt = self.conn and self.conn:prepare(SHELF_SYNC_SELECT .. " WHERE local_path = ? ORDER BY updated_at DESC LIMIT 1")
+function Database:getShelfSyncEntryByLocalPath(local_path, prefer_metadata)
+    local metadata_order = prefer_metadata
+        and "CASE WHEN length(trim(remote_series_name)) > 0 THEN 0 ELSE 1 END, " or ""
+    local stmt = self.conn and self.conn:prepare(SHELF_SYNC_SELECT
+        .. " WHERE local_path = ? ORDER BY " .. metadata_order .. "updated_at DESC, id DESC LIMIT 1")
     if not stmt then
         return nil
     end

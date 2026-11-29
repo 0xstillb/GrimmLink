@@ -138,7 +138,10 @@ Adapter V2 currently supports regular shelves. The Magic Shelf menu remains visi
 | Batched pending-removal drain for large shelves | ✅ |
 | SimpleUI bookinfo refresh | ✅ |
 
-PDFs imported through Shelf Sync display the synced series, series index, and language in Book Information. Language requires an Adapter that includes it in the shelf response.
+PDFs imported through Shelf Sync display the synced series, series index, and
+language in Book Information. Android storage aliases are recognized, and Shelf
+Sync refreshes SimpleUI's Library when books or cached metadata change. Language
+requires an Adapter that includes it in the shelf response.
 
 Shelf sync loads every Adapter page in the background and stops before applying changes if a page is missing or its boundary changes. This keeps a slow or incomplete response from freezing KOReader or causing a partial shelf update. Shelf sync is designed to keep Grimmory as the source of truth while making selected books available locally on the device.
 
@@ -318,10 +321,13 @@ time out, it also checks direct TCP reachability and reports whether KOReader's
 HTTP proxy is enabled, helping distinguish Adapter delays from device network
 routing problems.
 
-When Auto pull on open is enabled, GrimmLink waits for the document to become
-ready and checks its remote progress by content hash. It shows a choice when the
-remote position is newer or conflicts with the local position; matching positions
-do not trigger a dialog. The first authenticated request may take up to 10 seconds.
+When Auto pull on open is enabled, GrimmLink checks remote progress by content
+hash in the background each time a tracked book opens while online.
+A newer or conflicting remote position opens the progress dialog.
+From the reader menu, **Pull Remote Progress** also offers the remote position
+when the local position is newer. Pulls for the same open book share an active
+request. The comparison uses saved locations or the configured page and
+percentage thresholds, depending on the book format.
 
 ### ✅ Recommended settings
 

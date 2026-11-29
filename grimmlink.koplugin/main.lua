@@ -1042,6 +1042,7 @@ if LifecycleController and type(LifecycleController.install) == "function" then
         DEFAULTS = DEFAULTS,
         READING_COMPLETION_END_DIALOG_INITIAL_DELAY_SECONDS = READING_COMPLETION_END_DIALOG_INITIAL_DELAY_SECONDS,
         detectPluginDir = detectPluginDir,
+        realpath = ffiutil.realpath,
         normalizeNickname = normalizeNickname,
         normalizeShelfType = normalizeShelfType,
         normalizeSsid = normalizeSsid,
