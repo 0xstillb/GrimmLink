@@ -15,6 +15,7 @@ function M.install(Grimmlink, deps)
     local UIManager = deps.UIManager
     local Updater = deps.Updater
     local Util = deps.Util
+    local realpath = deps.realpath
     local DEFAULTS = deps.DEFAULTS
     local READING_COMPLETION_END_DIALOG_INITIAL_DELAY_SECONDS = deps.READING_COMPLETION_END_DIALOG_INITIAL_DELAY_SECONDS
     local detectPluginDir = deps.detectPluginDir
@@ -228,27 +229,94 @@ function Grimmlink:init()
     self:registerDispatcherActions()
     self:maybeCheckForUpdatesOnStartup()
     self:maybePromptFirstRunSetup()
+    self:installShelfBookInfoHook()
     self:processDeviceDebugCommandFile("init")
     self:scheduleOpenDocumentSession("init")
     return true
 end
 
-function Grimmlink:onReaderReady()
-    self:ensureMainMenuRegistered()
-    if not self.enabled then
+local function hasValue(value)
+    return value ~= nil and value ~= "" and value ~= false
+end
+
+function Grimmlink:findPdfShelfMetadata(path)
+    if not self.enabled or not self.db or type(path) ~= "string" or not path:lower():match("%.pdf$") then
         return
     end
+    local lookup = self.db.getShelfSyncEntryByLocalPath
+    if not lookup then return end
+    local row = lookup(self.db, path, true)
+    if row and hasValue(row.remote_series_name) then return row end
+
+    local paths = { [path] = true }
+    local function try(candidate)
+        if not candidate or paths[candidate] then return end
+        paths[candidate] = true
+        local other = lookup(self.db, candidate, true)
+        if other and hasValue(other.remote_series_name) then return other end
+        row = row or other
+    end
+    local normalized = Util and Util.normalizePath and Util.normalizePath(path) or path
+    local found = try(normalized)
+    if found then return found end
+    if realpath then
+        local resolved = realpath(normalized)
+        found = try(resolved)
+        if found then return found end
+        -- Android can expose the same storage through all of these roots. Check the
+        -- resolved root first to avoid mixing files between profiles or storage volumes.
+        if resolved then
+            for _, alias in ipairs({ "/sdcard", "/mnt/sdcard", "/storage/self/primary" }) do
+                local root = realpath(alias)
+                if root and resolved:sub(1, #root + 1) == root .. "/" then
+                    found = try(alias .. resolved:sub(#root + 1))
+                    if found then return found end
+                end
+            end
+        end
+    end
+    return row
+end
+
+local function fillPdfShelfMetadata(props, entry)
+    if not hasValue(props.series) then props.series = entry.remote_series_name end
+    if props.series == entry.remote_series_name and not hasValue(props.series_index) then
+        props.series_index = entry.remote_series_number
+    end
+    if not hasValue(props.language) then props.language = entry.remote_language end
+end
+
+function Grimmlink:installShelfBookInfoHook()
+    local bookinfo = self.ui and self.ui.bookinfo
+    if self._shelf_bookinfo_hook or not bookinfo or type(bookinfo.show) ~= "function"
+        or type(bookinfo.getDocProps) ~= "function" then
+        return
+    end
+    local original = bookinfo.show
+    self._shelf_bookinfo_hook = true
+    bookinfo.show = function(widget, target, props)
+        local path = type(target) == "table" and target:readSetting("doc_path") or target
+        local entry = self:findPdfShelfMetadata(path)
+        if entry then
+            local merged = {}
+            for key, value in pairs(props or widget:getDocProps(path) or {}) do
+                merged[key] = value
+            end
+            fillPdfShelfMetadata(merged, entry)
+            props = merged
+        end
+        return original(widget, target, props)
+    end
+end
+
+function Grimmlink:onReaderReady()
+    self:ensureMainMenuRegistered()
+    if not self.enabled then return end
     local document = self.ui and self.ui.document
     local props = self.ui and self.ui.doc_props
-    if document and document.is_pdf and document.file and props and self.db then
-        local entry = self.db:getShelfSyncEntryByLocalPath(document.file)
-        if entry then
-            props.series = props.series or entry.remote_series_name
-            if props.series == entry.remote_series_name then
-                props.series_index = props.series_index or entry.remote_series_number
-            end
-            props.language = props.language or entry.remote_language
-        end
+    if document and document.is_pdf and props then
+        local entry = self:findPdfShelfMetadata(document.file)
+        if entry then fillPdfShelfMetadata(props, entry) end
     end
     self:scheduleOpenDocumentSession("reader_ready")
 end

@@ -1085,7 +1085,7 @@ function Grimmlink:finishProgressPull(context, state, response, code, manual, al
     self:rememberRemoteSnapshot(context.file_hash, remote_snapshot, manual and "manual-pull" or "open-remote")
 
     local decision = self:compareOpenProgress(comparison_local, remote_snapshot, state)
-    if decision == "remote_newer" or decision == "conflict" then
+    if decision == "remote_newer" or decision == "conflict" or (manual and decision == "local_newer") then
         local function show_conflict_dialog()
             if self.current_session == session then
                 self:showProgressConflictDialog(context.file_hash, local_snapshot, remote_snapshot)
@@ -1099,9 +1099,16 @@ function Grimmlink:finishProgressPull(context, state, response, code, manual, al
     end
 end
 
-function Grimmlink:startProgressPull(context, manual)
+function Grimmlink:startProgressPull(context, manual, on_done)
     if not context or not context.session or self.current_session ~= context.session then
         return false
+    end
+    local session = context.session
+    if session.progress_pull then
+        local pending = session.progress_pull
+        pending.manual = pending.manual or manual
+        pending.on_done = pending.on_done or on_done
+        return true
     end
     -- Progress is keyed by the content hash. A cached/resolved book ID is useful
     -- metadata, but must not block pulls when the hash is already known.
@@ -1134,39 +1141,40 @@ function Grimmlink:startProgressPull(context, manual)
     end
 
     local state = self.db:getProgressState(context.file_hash)
-    local request_ok, success, response, code = pcall(
-        self.api.getProgress,
-        self.api,
-        context.file_hash,
-        math.max(tonumber(self.api.timeout) or 25, 10)
-    )
-    if not request_ok then
-        self:logWarn("GrimmLink progress pull failed:", safeToString(success))
-        if manual then
-            self:showMessage(T(_("Remote progress fetch failed:\n%1"), safeToString(success)), 4)
+    local timeout = math.max(tonumber(self.api.timeout) or 25, 10)
+    local pending = { manual = manual, on_done = on_done }
+    session.progress_pull = pending
+    self:runAdapterRequest(function(api)
+        return api:getProgress(context.file_hash, timeout)
+    end, function(success, response, code)
+        if session.progress_pull ~= pending then
+            return
         end
-        return false
-    end
-    if not success then
-        local _api_error, api_error_class = self:classifyApiOutcome(code, response)
-        self:logWarn("GrimmLink progress pull failed:", safeToString(response or code))
-        if manual then
-            if api_error_class == "permanent_not_found" then
-                self:showMessage(_("No remote progress found for this book"), 3)
-            else
-                self:showMessage(T(_("Remote progress fetch failed:\n%1"), safeToString(response)), 4)
+        session.progress_pull = nil
+        if self.current_session ~= session then
+            return
+        end
+        if success == false then
+            local _api_error, api_error_class = self:classifyApiOutcome(code, response)
+            self:logWarn("GrimmLink progress pull failed:", safeToString(response or code))
+            if pending.manual then
+                if api_error_class == "permanent_not_found" then
+                    self:showMessage(_("No remote progress found for this book"), 3)
+                else
+                    self:showMessage(T(_("Remote progress fetch failed:\n%1"), safeToString(response)), 4)
+                end
             end
+        elseif success then
+            self:finishProgressPull(context, state, response, code, pending.manual, true)
         end
-        return false
-    end
-    if self.current_session ~= context.session then
-        return false
-    end
-    self:finishProgressPull(context, state, response, code, manual, true)
+        if pending.on_done then
+            pending.on_done()
+        end
+    end)
     return true
 end
 
-function Grimmlink:maybePullRemoteProgress(file_hash, file_path, book_id, book_file_id, silent)
+function Grimmlink:maybePullRemoteProgress(file_hash, file_path, book_id, book_file_id, on_done)
     if not self.db or not self.auto_pull_on_open or not file_hash or file_hash == "" then
         return
     end
@@ -1180,13 +1188,13 @@ function Grimmlink:maybePullRemoteProgress(file_hash, file_path, book_id, book_f
     if not session or session.file_hash ~= file_hash then
         return
     end
-    self:startProgressPull({
+    return self:startProgressPull({
         session = session,
         file_hash = file_hash,
         file_path = file_path,
         book_id = book_id,
         book_file_id = book_file_id,
-    }, false)
+    }, false, on_done)
 end
 
 function Grimmlink:manualPullProgress()

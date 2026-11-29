@@ -1033,7 +1033,7 @@ describe("GrimmLink helper methods", function()
             code = 200,
         }
 
-        plugin:maybePullRemoteProgress("hash-3", "/books/demo.epub", 99, nil, true)
+        plugin:maybePullRemoteProgress("hash-3", "/books/demo.epub", 99, nil)
         assert.are.equal("getProgress", plugin.api.calls[1].name)
         assert.is_true(plugin.api.calls[1].timeout >= 10)
         local dialog = UIManager.getLastShown()
@@ -1051,9 +1051,50 @@ describe("GrimmLink helper methods", function()
             currentPage = 4, totalPages = 100, timestamp = 500,
         } }
         UIManager.reset()
-        plugin:maybePullRemoteProgress("hash-same", "/books/demo.epub", 99, nil, true)
+        plugin:maybePullRemoteProgress("hash-same", "/books/demo.epub", 99, nil)
         assert.are.equal("getProgress", plugin.api.calls[1].name)
         assert.is_nil(UIManager.getLastShown())
+    end)
+
+    it("shares a pending open pull with the manual action and offers an older remote position", function()
+        local plugin = newPlugin()
+        local session = { file_hash = "hash-shared", file_path = "/books/demo.epub" }
+        plugin.current_session = session
+        plugin.db.progress_state[session.file_hash] = {
+            local_location = "/4", local_timestamp = 300,
+            remote_location = "/2", remote_timestamp = 200,
+        }
+        local requests, completed = 0, 0
+        local respond
+        plugin.runAdapterRequest = function(_, _, callback)
+            requests = requests + 1
+            respond = callback
+        end
+        assert.is_true(plugin:maybePullRemoteProgress(session.file_hash, session.file_path, nil, nil, function()
+            completed = completed + 1
+        end))
+        plugin:manualPullProgress()
+        assert.are.equal(1, requests)
+        assert.are.equal(0, completed)
+        assert.is_nil(UIManager.getLastShown())
+        respond(true, { location = "/2", progress = "/2", timestamp = 200 }, 200)
+        assert.are.equal(1, completed)
+        assert.is_nil(session.progress_pull)
+        assert.are.equal("Use Remote", UIManager.getLastShown().buttons[1][2].text)
+    end)
+
+    it("discards a background pull completed after the reader switches sessions", function()
+        local plugin = newPlugin()
+        local session = { file_hash = "hash-old", file_path = "/books/demo.epub" }
+        plugin.current_session = session
+        local respond
+        plugin.runAdapterRequest = function(_, _, callback) respond = callback end
+        plugin:manualPullProgress()
+        plugin.current_session = { file_hash = session.file_hash, file_path = session.file_path }
+        respond(true, { location = "/80", progress = "/80", timestamp = 500 }, 200)
+        assert.is_nil(session.progress_pull)
+        assert.is_nil(UIManager.getLastShown())
+        assert.is_nil(plugin.db:getProgressState(session.file_hash))
     end)
 
     it("replaces an existing remote progress prompt instead of stacking dialogs", function()
@@ -3460,6 +3501,43 @@ describe("GrimmLink helper methods", function()
         plugin.ui.doc_props = {}
         plugin:onReaderReady()
         assert.same({ series = "Novel", series_index = 2.5, language = "th" }, plugin.ui.doc_props)
+    end)
+
+    it("displays shelf PDF series from the Library Book Information hook", function()
+        local plugin = newPlugin()
+        plugin.enabled = true
+        local path = "/sdcard/Books/Novel.pdf"
+        local props = { language = "ja" }
+        local displayed
+        plugin.ui.bookinfo = {
+            getDocProps = function() return props end,
+            show = function(_, _, merged) displayed = merged end,
+        }
+        plugin.db.getShelfSyncEntryByLocalPath = function(_, file_path, prefer_metadata)
+            assert.are.equal(path, file_path)
+            assert.is_true(prefer_metadata)
+            return { remote_series_name = "Novel", remote_series_number = 2.5, remote_language = "th" }
+        end
+        plugin:installShelfBookInfoHook()
+        plugin.ui.bookinfo:show(path)
+        assert.same({ series = "Novel", series_index = 2.5, language = "ja" }, displayed)
+        assert.same({ language = "ja" }, props)
+    end)
+
+    it("invalidates SimpleUI and broadcasts metadata changes on a metadata-only resync", function()
+        local plugin = newPlugin()
+        local module_name = "features/library/sui_foldercovers"
+        local original = package.loaded[module_name]
+        local broadcast = UIManager.broadcastEvent
+        local calls = {}
+        package.loaded[module_name] = {
+            invalidateItemTableCache = function() calls[#calls + 1] = "invalidate" end,
+        }
+        UIManager.broadcastEvent = function(_, event) calls[#calls + 1] = event.handler end
+        plugin:_broadcastSyncResult({ synced = 0, deleted = 0, bookinfo_cache_updated = true })
+        package.loaded[module_name] = original
+        UIManager.broadcastEvent = broadcast
+        assert.same({ "invalidate", "onBookMetadataChanged" }, calls)
     end)
 
     it("starts a session after reader UI settles when a document is ready", function()

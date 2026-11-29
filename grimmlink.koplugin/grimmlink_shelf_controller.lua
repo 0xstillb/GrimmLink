@@ -188,7 +188,8 @@ end
 -- Broadcast sync result so other plugins (e.g. SimpleUI) can react.
 function Grimmlink:_broadcastSyncResult(result)
     if not Event then return end
-    if (result.synced or 0) == 0 and (result.deleted or 0) == 0 then return end
+    local files_changed = (result.synced or 0) > 0 or (result.deleted or 0) > 0
+    if not files_changed and not result.bookinfo_cache_updated then return end
     local event_shelf_type = normalizeShelfType(
         (result and result.shelf_type)
         or self._active_sync_shelf_type
@@ -207,13 +208,22 @@ function Grimmlink:_broadcastSyncResult(result)
         metadata_index_path = result.metadata_index_path,
     })
     local function _emit()
+        -- SimpleUI can serve the previous item table even after refreshPath,
+        -- e.g. for virtual folders or changes within one mtime tick.
+        local foldercovers = package.loaded["features/library/sui_foldercovers"]
+        if type(foldercovers) == "table" and type(foldercovers.invalidateItemTableCache) == "function" then
+            pcall(foldercovers.invalidateItemTableCache)
+        end
+        local refresh = Event:new("BookMetadataChanged")
         if UIManager and type(UIManager.broadcastEvent) == "function" then
-            pcall(UIManager.broadcastEvent, UIManager, ev)
+            pcall(UIManager.broadcastEvent, UIManager, refresh)
+            if files_changed then pcall(UIManager.broadcastEvent, UIManager, ev) end
             return
         end
         local FM2 = FileManager and FileManager.instance
         if FM2 and type(FM2.handleEvent) == "function" then
-            pcall(FM2.handleEvent, FM2, ev)
+            pcall(FM2.handleEvent, FM2, refresh)
+            if files_changed then pcall(FM2.handleEvent, FM2, ev) end
         end
     end
     if UIManager and type(UIManager.scheduleIn) == "function" then
@@ -750,21 +760,28 @@ function Grimmlink:syncShelfNow(silent, opts)
         if type(done_callback) ~= "function" then
             return
         end
-        if shouldSkipExpensivePostSyncWork() then
+        local unchanged = shouldSkipExpensivePostSyncWork()
+        if unchanged and silent then
             result.metadata_index_path = nil
             done_callback()
             return
         end
 
         UIManager:scheduleIn(0.01, function()
-            local resolved_dir = grimmlink_self.shelf_sync:resolveDownloadDir(active_download_dir)
             local index_path
-            pcall(function()
-                index_path = grimmlink_self.shelf_sync:writeMetadataIndex(nil, resolved_dir)
-            end)
-            pcall(function()
-                grimmlink_self.shelf_sync:upsertBookInfoCache(nil)
-            end)
+            if not unchanged then
+                local resolved_dir = grimmlink_self.shelf_sync:resolveDownloadDir(active_download_dir)
+                pcall(function()
+                    index_path = grimmlink_self.shelf_sync:writeMetadataIndex(nil, resolved_dir)
+                end)
+            end
+            -- A manual sync can restore rows overwritten by a previous cover scan.
+            local ok, counts = pcall(grimmlink_self.shelf_sync.upsertBookInfoCache, grimmlink_self.shelf_sync, nil)
+            if not ok then
+                logger.warn("GrimmLink: could not apply shelf metadata to book info cache:", counts)
+            elseif type(counts) == "table" then
+                result.bookinfo_cache_updated = (counts.updated or 0) + (counts.inserted or 0) > 0
+            end
             result.metadata_index_path = index_path
             done_callback()
         end)
@@ -933,25 +950,6 @@ function Grimmlink:syncShelfNow(silent, opts)
 
         local refresh_result = { total = #downloaded_files_to_refresh, refreshed = 0, failed = 0, errors = {} }
         local refresh_index = 0
-        local function rebuildSimpleUiMetadataCache()
-            if not grimmlink_self.shelf_sync or type(grimmlink_self.shelf_sync.rebuildBookInfoCacheFromIndex) ~= "function" then
-                return nil
-            end
-            local rebuild_download_dir = active_download_dir
-            if type(grimmlink_self.shelf_sync.resolveDownloadDir) == "function" then
-                rebuild_download_dir = grimmlink_self.shelf_sync:resolveDownloadDir(active_download_dir)
-            end
-            local ok_rebuild, counts_or_err = pcall(
-                grimmlink_self.shelf_sync.rebuildBookInfoCacheFromIndex,
-                grimmlink_self.shelf_sync,
-                rebuild_download_dir
-            )
-            if ok_rebuild then
-                return counts_or_err
-            end
-            return { error = safeToString(counts_or_err) }
-        end
-
         if not silent then
             grimmlink_self:showShelfSyncMessage(_("Refreshing book info..."), 2)
         end
@@ -987,7 +985,6 @@ function Grimmlink:syncShelfNow(silent, opts)
 
             if refresh_index >= #downloaded_files_to_refresh then
                 result.bookinfo_refresh = refresh_result
-                result.simpleui_cache_rebuild = rebuildSimpleUiMetadataCache()
                 if not silent then
                     if refresh_result.failed > 0 then
                         grimmlink_self:showShelfSyncMessage(
@@ -1119,8 +1116,9 @@ function Grimmlink:syncShelfNow(silent, opts)
         end
         runPendingShelfRemovalDrain(function()
             runCleanupPhaseAsync(function()
-                runPostSyncMetadataIndexUpdate(function()
-                    runPostSyncBookInfoRefresh(finalizeSyncState)
+                -- Cover extraction recreates the cache row from the file's embedded metadata.
+                runPostSyncBookInfoRefresh(function()
+                    runPostSyncMetadataIndexUpdate(finalizeSyncState)
                 end)
             end, false)
         end)

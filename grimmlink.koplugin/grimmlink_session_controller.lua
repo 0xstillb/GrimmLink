@@ -87,18 +87,6 @@ function Grimmlink:startSession()
         if session.tracking_enabled == false then
             return
         end
-        local sync_ok, sync_result = self:invokeSafely("session open sync", function()
-            -- Pull by content hash before resolving book metadata. Progress lookup
-            -- does not need a book ID, and a blocking book lookup must not prevent
-            -- the open-time jump prompt from being requested.
-            self:maybePullRemoteProgress(file_hash, file_path, book_id, book_file_id, true)
-            if self.current_session ~= session then
-                return
-            end
-        end, {}, { silent = true })
-        if not sync_ok then
-            self:logWarn("GrimmLink session open sync failed:", tostring(sync_result))
-        end
         local function finishOpenSync()
             if self.current_session ~= session then return end
             self:invokeSafely("session open metadata", function()
@@ -127,10 +115,23 @@ function Grimmlink:startSession()
             end
             end, {}, { silent = true })
         end
-        if UIManager and type(UIManager.scheduleIn) == "function" then
-            UIManager:scheduleIn(1.25, finishOpenSync)
-        else
-            finishOpenSync()
+        local function scheduleOpenSyncCompletion()
+            if UIManager and type(UIManager.scheduleIn) == "function" then
+                UIManager:scheduleIn(1.25, finishOpenSync)
+            else
+                finishOpenSync()
+            end
+        end
+        -- Pull by content hash before looking up the book or uploading pending changes.
+        local ok, started = self:invokeSafely("session open sync", function()
+            return self:maybePullRemoteProgress(file_hash, file_path, book_id, book_file_id, scheduleOpenSyncCompletion)
+        end, {}, { silent = true })
+        if not ok then
+            session.progress_pull = nil
+            self:logWarn("GrimmLink session open sync failed:", tostring(started))
+        end
+        if not ok or not started then
+            scheduleOpenSyncCompletion()
         end
     end
 
