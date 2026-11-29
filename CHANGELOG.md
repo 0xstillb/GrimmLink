@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased
+## ## Unreleased
 
-# [v3.0.3]
+# [v3.0.4]
+
+- Use LuaSocket in the KOReader process for connection tests and remote progress pulls over direct IPv4 HTTP on Android, with shorter socket timeouts.
+- Open the TCP connection in KOReader and hand it to the HTTP worker for Shelf Sync. Keep queued requests moving if the worker fails to start.
+- Save the latest connection test to a shareable `grimmlink-connection.log` with request steps and timings. The log omits credentials, tokens, server URLs, and response bodies.
+- Keep synced PDF series, series index, and language in Book Information and refresh SimpleUI Library after Shelf Sync.
+
+v3.0.3]
 
 - Restore R4 PDF Book Information lookup, including Android storage aliases and preference for shelf entries with series metadata.
 - Refresh SimpleUI after shelf changes and apply synced metadata after cover extraction, including when manually resyncing existing books.

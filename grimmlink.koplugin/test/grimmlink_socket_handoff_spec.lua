@@ -1,0 +1,129 @@
+describe("Android socket handoff", function()
+    local function exerciseWorker(mode)
+        local names = {"datastorage", "socket", "socket.http", "socket.url"}
+        local original, traces, buffer, connect_count, close_count = {}, {}, {}, 0, 0
+        local clock, sent, cancelled = 0, false, false
+        local tcp = {
+            settimeout = function() return 1 end,
+            connect = function(_, host, port)
+                assert.are.equal("192.168.1.116", host)
+                assert.are.equal(8085, port)
+                connect_count = connect_count + 1
+                return 1
+            end,
+            send = function(_, data) sent = true; return #data end,
+            close = function() close_count = close_count + 1 end,
+        }
+        local modules = {
+            { getDataDir = function() return "." end },
+            { tcp = function() return tcp end, gettime = function() clock = clock + 0.1; return clock end },
+            { request = function(req)
+                assert.is_false(req.redirect)
+                local connection = req.create()
+                assert.are.equal(1, connection:connect("192.168.1.116", 8085))
+                assert.is_nil(connection:connect("192.168.1.117", 8085))
+                assert.are.equal(4, connection:send("test"))
+                assert.are.equal(1, req.sink("response"))
+                return 1, 200, {}
+            end },
+            { parse = function() return {host = "192.168.1.116", scheme = "http", port = "8085", path = "/healthcheck"} end },
+        }
+        for i, name in ipairs(names) do
+            original[i] = package.loaded[name]
+            package.loaded[name] = modules[i]
+        end
+        local ok, handoff = pcall(dofile, "grimmlink_socket_handoff.lua")
+        for i, name in ipairs(names) do package.loaded[name] = original[i] end
+        assert.is_true(ok)
+        local lfs = require("lfs")
+        local had_cache = lfs.attributes("cache") ~= nil
+        if not had_cache then assert(lfs.mkdir("cache")) end
+        local succeeded, result, code = pcall(handoff.request, {
+            url = "http://192.168.1.116:8085/healthcheck", method = "GET",
+            sink = function(chunk) if chunk then buffer[#buffer + 1] = chunk end; return 1 end,
+        }, 4, function(work)
+            assert.are.equal(1, connect_count)
+            if mode ~= "success" then
+                cancelled = mode == "cancelled"
+                return false
+            end
+            return true, work()
+        end, function() return cancelled end, function(label, stage, _, result)
+            traces[#traces + 1] = {label, stage, result}
+        end)
+        if not had_cache then lfs.rmdir("cache") end
+        assert.is_true(succeeded, result)
+        if mode ~= "success" then
+            assert.are.equal(1, close_count)
+            assert.is_nil(result)
+            return code, traces[2][3]
+        end
+        assert.are.equal(1, result)
+        assert.are.equal(200, code)
+        assert.are.equal(1, connect_count)
+        assert.are.equal(1, close_count)
+        assert.is_true(sent)
+        assert.same({"response"}, buffer)
+        assert.same({
+            {"adapter_health", "main_tcp", "connected"},
+            {"adapter_health", "worker_http_inherited", 200},
+        }, traces)
+    end
+
+    it("uses stock HTTP with a short timeout and restores the timeout after errors", function()
+        local names = {"datastorage", "socket", "socket.http", "socket.url"}
+        local original = {}
+        local calls = 0
+        local http = { TIMEOUT = 60 }
+        http.request = function(req)
+            calls = calls + 1
+            assert.are.equal(3, http.TIMEOUT)
+            assert.is_nil(req.create)
+            assert.is_false(req.redirect)
+            if calls == 1 then return 1, 200, {} end
+            error("unexpected private detail")
+        end
+        local modules = {{}, {gettime = function() return 1 end}, http, {
+            parse = function() return {path = "/healthcheck", scheme = "http", host = "192.168.1.116"} end,
+        }}
+        for i, name in ipairs(names) do
+            original[i] = package.loaded[name]
+            package.loaded[name] = modules[i]
+        end
+        local ok, transport = pcall(dofile, "grimmlink_socket_handoff.lua")
+        for i, name in ipairs(names) do package.loaded[name] = original[i] end
+        assert.is_true(ok)
+        local req = {url = "http://192.168.1.116:8085/healthcheck", method = "GET"}
+        local function notCancelled() return false end
+        local logged = {}
+        local function record(_, phase, _, result)
+            assert.are.equal("main_stock_http", phase)
+            logged[#logged + 1] = result
+        end
+        local result, code = transport.requestInMain(req, 30, notCancelled, record)
+        assert.are.equal(200, code)
+        assert.are.equal(1, result)
+        assert.are.equal(60, http.TIMEOUT)
+        result, code = transport.requestInMain(req, 30, notCancelled, record)
+        assert.is_nil(result)
+        assert.are.equal("HTTP request failed (main LuaSocket)", code)
+        assert.are.equal(60, http.TIMEOUT)
+        assert.same({200, "request failed"}, logged)
+    end)
+
+    it("opens TCP once and sends HTTP over the same connection", function()
+        exerciseWorker("success")
+    end)
+
+    it("reports a worker failure when the user did not cancel", function()
+        local err, trace = exerciseWorker("failure")
+        assert.are.equal("HTTP worker did not complete (worker_http_inherited)", err)
+        assert.are.equal("HTTP worker did not complete", trace)
+    end)
+
+    it("preserves the cancellation result when the user cancelled the worker", function()
+        local err, trace = exerciseWorker("cancelled")
+        assert.are.equal("cancelled", err)
+        assert.are.equal("cancelled", trace)
+    end)
+end)

@@ -3359,6 +3359,165 @@ describe("GrimmLink helper methods", function()
         assert.is_false(plugin._connection_test_running)
     end)
 
+    it("automatically saves a shareable connection log without server text", function()
+        local plugin = newPlugin()
+        local actual
+        plugin.file_logger = {
+            saveConnectionReport = function(_, report)
+                actual = report
+                return "/sdcard/koreader/grimmlink-connection.log"
+            end,
+        }
+        local result = plugin:reportConnectionTest(true, "http://192.168.1.116:8085",
+            "private-wifi", "local", "default_local", os.time(), false, "timeout secret-response",
+            nil, {
+                main_http = true,
+                connection_stage = "session_check",
+                handoff_trace = {"session_check / main_stock_http / 3000ms / timeout"},
+            })
+        assert.is_false(result)
+        assert.is_string(actual)
+        assert.is_truthy(actual:find("Result: failed", 1, true))
+        assert.is_truthy(actual:find("main_stock_http", 1, true))
+        assert.is_falsy(actual:find("secret-response", 1, true))
+        assert.is_falsy(actual:find("192.168.1.116", 1, true))
+        assert.is_falsy(actual:find("private-wifi", 1, true))
+        assert.is_truthy(UIManager.getLastShown().title:find("grimmlink-connection.log", 1, true))
+    end)
+
+    it("writes the latest connection report to its own .log file", function()
+        local lfs = require("lfs")
+        local logger = dofile("grimmlink_file_logger.lua")
+        local dir = "connection-log-test-" .. tostring(os.time())
+        assert(lfs.mkdir(dir))
+        local path = dir .. "/grimmlink-connection.log"
+        local ok, err = pcall(function()
+            local file_logger = logger:new({log_dir = dir})
+            assert.are.equal(path, file_logger:saveConnectionReport("old report"))
+            assert.are.equal(path, file_logger:saveConnectionReport("latest report"))
+            local file = assert(io.open(path, "r"))
+            local content = file:read("*a")
+            file:close()
+            assert.is_truthy(content:find("latest report", 1, true))
+            assert.is_falsy(content:find("old report", 1, true))
+        end)
+        os.remove(path)
+        lfs.rmdir(dir)
+        assert.is_true(ok, err)
+    end)
+
+    it("uses main LuaSocket for the Android Local connection test", function()
+        local plugin = newPlugin()
+        local main_calls = 0
+        plugin.getSocketHandoff = function(_, _, prefer_main)
+            assert.is_true(prefer_main)
+            return { requestInMain = function(_, _, _, trace)
+                main_calls = main_calls + 1
+                trace("session_create", "main_stock_http", 10, 200)
+                return 1, 200
+            end }
+        end
+        plugin.runAdapterTask = function() error("unexpected worker") end
+        plugin.api.checkConnection = function(api)
+            local ok, code = api.request_transport({url = api.server_url}, 30)
+            return ok ~= nil, {}, code, { connection_stage = "session_create" }
+        end
+        assert.is_true(plugin:testConnection(true))
+        assert.are.equal(1, main_calls)
+        assert.are.equal("success", plugin.last_connection_test_result)
+        assert.is_truthy(UIManager.getLastShown().title:find("Transport: Main LuaSocket", 1, true))
+    end)
+
+    it("requests main LuaSocket for both automatic and manual progress pulls", function()
+        for _, manual in ipairs({false, true}) do
+            local plugin = newPlugin()
+            local session = { file_hash = "hash-main", file_path = "/books/demo.epub" }
+            plugin.current_session = session
+            local calls = 0
+            plugin.runAdapterRequest = function(_, _, finish, _, _, prefer_main)
+                calls = calls + 1
+                assert.is_true(prefer_main)
+                finish(nil)
+            end
+            if manual then
+                plugin:manualPullProgress()
+            else
+                assert.is_true(plugin:maybePullRemoteProgress(session.file_hash, session.file_path))
+            end
+            assert.are.equal(1, calls)
+            assert.is_nil(session.progress_pull)
+        end
+    end)
+
+    it("runs a socket worker through the scheduler and reuses a queued session", function()
+        local plugin = newPlugin()
+        local pending, callbacks, tokens = {}, {}, {}
+        local original_schedule = UIManager.scheduleIn
+        UIManager.scheduleIn = function(_, _, work) pending[#pending + 1] = work end
+        plugin.getSocketHandoff = function()
+            return { request = function(_, _, run_worker, cancelled, trace)
+                assert.is_false(cancelled())
+                trace("session_check", "main_tcp", 8, "connected")
+                local completed, status = run_worker(function() return 200 end)
+                assert.is_true(completed)
+                return 1, status
+            end }
+        end
+        plugin.runAdapterTask = function(_, work, finish)
+            pending[#pending + 1] = function() finish(true, work()) end
+        end
+        local ok, err = pcall(function()
+            for i = 1, 2 do
+                assert.is_true(plugin:runAdapterRequest(function(api)
+                    tokens[i] = api.session_token
+                    local _, status = api.request_transport({}, 4)
+                    api.session_token = "shared-token"
+                    return true, {}, status
+                end, function(success, _, status, details)
+                    assert.is_true(success)
+                    assert.are.equal(200, status)
+                    assert.are.equal(1, #details.handoff_trace)
+                    callbacks[#callbacks + 1] = i
+                end))
+            end
+            assert.same({}, callbacks)
+            while #pending > 0 do table.remove(pending, 1)() end
+            assert.same({1, 2}, callbacks)
+            assert.are.equal("shared-token", tokens[2])
+        end)
+        UIManager.scheduleIn = original_schedule
+        assert.is_true(ok, err)
+    end)
+
+    it("releases the handoff queue when launching the worker raises an error", function()
+        local plugin = newPlugin()
+        local pending, results = {}, {}
+        local launches = 0
+        local original_schedule = UIManager.scheduleIn
+        UIManager.scheduleIn = function(_, _, work) pending[#pending + 1] = work end
+        plugin.runAdapterTask = function(_, work, complete)
+            launches = launches + 1
+            if launches == 1 then error("private launch detail") end
+            pending[#pending + 1] = function() complete(true, work()) end
+        end
+        local ok, err = pcall(function()
+            for _ = 1, 2 do
+                plugin:runSocketHandoffJob(function(run_worker)
+                    local completed, result = run_worker(function() return "second request complete" end)
+                    return completed and result or result.error
+                end, function(completed, result)
+                    assert.is_true(completed)
+                    results[#results + 1] = result
+                end)
+            end
+            while #pending > 0 do table.remove(pending, 1)() end
+            assert.same({"HTTP worker launch failed", "second request complete"}, results)
+            assert.are.equal(0, #plugin._handoff_queue)
+        end)
+        UIManager.scheduleIn = original_schedule
+        assert.is_true(ok, err)
+    end)
+
     it("shows the Adapter's auth error after a background connection test", function()
         local plugin = newPlugin({ canRunAdapterTask = Grimmlink.canRunAdapterTask })
         plugin.api.testAuth = function() return false, "Link this Grimmory account", 501 end

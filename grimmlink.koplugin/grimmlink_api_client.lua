@@ -201,6 +201,12 @@ local function summarizeUrlForLogs(url)
     return text:gsub("%?.*$", "")
 end
 
+local function performHttp(client, protocol, request, timeout)
+    if client.request_transport then return client.request_transport(request, timeout) end
+    protocol.TIMEOUT = timeout
+    return protocol.request(request)
+end
+
 function APIClient:_performRequest(base_url, method, path, body, extra_headers, timeout_sec, without_auth)
     local request_started = _ok_socket and socket.gettime and socket.gettime() or os.time()
     local function elapsedMilliseconds()
@@ -211,7 +217,6 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
     self:log("info", "GrimmLink API:", method, summarizeUrlForLogs(url))
 
     local protocol = url:match("^https://") and https or http
-    protocol.TIMEOUT = timeout_sec or self.timeout
 
     local headers = cloneHeaders(extra_headers)
     headers["Accept"] = headers["Accept"] or "application/json"
@@ -238,13 +243,13 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
     end
 
     local response_buffer = {}
-    local ok, code, response_headers = protocol.request{
+    local ok, code, response_headers = performHttp(self, protocol, {
         url = url,
         method = method,
         headers = headers,
         source = source,
         sink = ltn12.sink.table(response_buffer),
-    }
+    }, timeout_sec or self.timeout)
 
     if type(code) ~= "number" then
         local error_message = tostring(code or ok or "connection failed")
@@ -441,7 +446,7 @@ function APIClient:checkConnection(auth_timeout, probe_timeout)
             details.adapter_health_elapsed_ms = health.elapsed_ms
             details.adapter_health_error = health.transport_error and tostring(health.response) or nil
             details.http_proxy_configured = http.PROXY ~= nil and http.PROXY ~= ""
-            local tcp = self:_probeDirectTcp(2)
+            local tcp = self.request_transport and {} or self:_probeDirectTcp(2)
             details.direct_tcp_available = tcp.available
             details.direct_tcp_elapsed_ms = tcp.elapsed_ms
             details.direct_tcp_error = tcp.error
@@ -1090,7 +1095,6 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
     end
 
     local protocol = url:match("^https://") and https or http
-    protocol.TIMEOUT = timeout
 
     -- Progress-tracking sink: wraps file writing with byte counting.
     local bytes_written = 0
@@ -1141,7 +1145,7 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
     end
 
     -- Use a custom sink instead of ltn12.sink.file so we can track progress.
-    local ok, code, response_headers = protocol.request{
+    local ok, code, response_headers = performHttp(self, protocol, {
         url = url,
         method = "GET",
         headers = {
@@ -1149,7 +1153,7 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
             ["Accept"] = "application/octet-stream",
         },
         sink = progress_sink,
-    }
+    }, timeout)
 
     -- Fire one final progress update so the UI shows 100%.
     if on_progress and bytes_written > 0 then
