@@ -1065,7 +1065,11 @@ describe("GrimmLink helper methods", function()
             remote_location = "/2", remote_timestamp = 200,
         }
         local requests, completed = 0, 0
-        local respond
+        local respond, jumped
+        plugin.jumpToLocation = function(_, location)
+            jumped = location
+            return true
+        end
         plugin.runAdapterRequest = function(_, _, callback)
             requests = requests + 1
             respond = callback
@@ -1076,11 +1080,17 @@ describe("GrimmLink helper methods", function()
         plugin:manualPullProgress()
         assert.are.equal(1, requests)
         assert.are.equal(0, completed)
-        assert.is_nil(UIManager.getLastShown())
+        local waiting = UIManager.getLastShown()
+        assert.are.equal("Pulling remote progress...", waiting.text)
         respond(true, { location = "/2", progress = "/2", timestamp = 200 }, 200)
         assert.are.equal(1, completed)
+        assert.are.equal(waiting, UIManager.getLastClosed())
         assert.is_nil(session.progress_pull)
-        assert.are.equal("Use Remote", UIManager.getLastShown().buttons[1][2].text)
+        local use_remote = UIManager.getLastShown().buttons[1][2]
+        assert.are.equal("Use Remote", use_remote.text)
+        assert.is_nil(jumped)
+        use_remote.callback()
+        assert.are.equal("/2", jumped)
     end)
 
     it("discards a background pull completed after the reader switches sessions", function()
@@ -1090,11 +1100,33 @@ describe("GrimmLink helper methods", function()
         local respond
         plugin.runAdapterRequest = function(_, _, callback) respond = callback end
         plugin:manualPullProgress()
+        local waiting = UIManager.getLastShown()
         plugin.current_session = { file_hash = session.file_hash, file_path = session.file_path }
         respond(true, { location = "/80", progress = "/80", timestamp = 500 }, 200)
         assert.is_nil(session.progress_pull)
-        assert.is_nil(UIManager.getLastShown())
+        assert.are.equal(waiting, UIManager.getLastShown())
+        assert.are.equal(waiting, UIManager.getLastClosed())
         assert.is_nil(plugin.db:getProgressState(session.file_hash))
+    end)
+
+    it("shows a retry message after a manual timeout and allows a new pull", function()
+        local plugin = newPlugin()
+        local session = { file_hash = "hash-retry", file_path = "/books/demo.epub" }
+        plugin.current_session = session
+        local respond, requests = nil, 0
+        plugin.runAdapterRequest = function(_, _, callback)
+            respond = callback
+            requests = requests + 1
+        end
+        plugin:manualPullProgress()
+        local waiting = UIManager.getLastShown()
+        assert.are.equal("Pulling remote progress...", waiting.text)
+        respond(false, "timeout (worker_http_inherited)")
+        assert.are.equal(waiting, UIManager.getLastClosed())
+        assert.is_nil(session.progress_pull)
+        assert.is_truthy(table.concat(UIManager.getShownTexts(), " "):find("Try again", 1, true))
+        plugin:manualPullProgress()
+        assert.are.equal(2, requests)
     end)
 
     it("replaces an existing remote progress prompt instead of stacking dialogs", function()
@@ -1218,6 +1250,115 @@ describe("GrimmLink helper methods", function()
         assert.is_true(applied)
         assert.are.equal(42, page_jump)
         assert.is_nil(location_jump)
+    end)
+
+    it("jumps to the exact adjacent PDF page after a Local Pull and Use Remote", function()
+        local plugin = newPlugin()
+        local session = { file_hash = "hash-pdf-adjacent", file_path = "/books/demo.pdf" }
+        plugin.current_session = session
+        plugin.active_url_source = "local"
+        plugin.ui.document.file = session.file_path
+        plugin.view = { state = { page = 41 } }
+        local reached, jumps = 41, {}
+        plugin.ui.paging.current_page = reached
+        plugin.ui.paging.getCurrentPage = nil
+        function plugin.ui.paging:onGotoPage(page)
+            jumps[#jumps + 1] = page
+            reached = page
+            self.current_page = page
+            return true
+        end
+        plugin.api.next_progress = { success = true, code = 200, response = {
+            fileFormat = "PDF", currentPage = 42, location = "42", percentage = 42,
+            timestamp = 500,
+        } }
+
+        plugin:manualPullProgress()
+        local dialog = UIManager.getLastShown()
+        assert.are.equal("Use Remote", dialog.buttons[1][2].text)
+        dialog.buttons[1][2].callback()
+        assert.same({42}, jumps)
+        assert.are.equal(42, reached)
+        assert.are.equal(42, plugin.db:getProgressState(session.file_hash).local_current_page)
+    end)
+
+    it("does not substitute a location or percentage if an exact remote PDF page cannot be reached", function()
+        local plugin = newPlugin()
+        local pages = {}
+        plugin.jumpToPage = function(_, page)
+            pages[#pages + 1] = page
+            return page ~= 42
+        end
+        plugin.jumpToLocation = function() error("a PDF page must not be replaced by a location") end
+
+        local applied = plugin:applyRemoteProgress({
+            fileFormat = "PDF", currentPage = 42, location = "42", percentage = 80,
+        })
+        assert.is_false(applied)
+        assert.same({42}, pages)
+    end)
+
+    it("refreshes the visible PDF page after closing Use Remote if paging already holds the target", function()
+        local plugin = newPlugin()
+        local local_snapshot = { fileFormat = "PDF", currentPage = 41, location = "41" }
+        local remote_snapshot = { fileFormat = "PDF", currentPage = 42, location = "42" }
+        plugin.current_session = { file_hash = "hash-visible", file_path = "/books/demo.pdf" }
+        plugin.ui.view = { state = { page = 41 } }
+        plugin.ui.paging.current_page = 42
+        local jumps, deferred, report = 0
+        plugin.file_logger = { saveSyncReport = function(_, value) report = value end }
+        function plugin.ui.paging:onGotoPage(page)
+            assert.are.equal(42, page)
+            jumps = jumps + 1
+            plugin.ui.view.state.page = page
+            return true
+        end
+
+        local original_next_tick = UIManager.nextTick
+        UIManager.nextTick = function(_, action) deferred = action end
+        local ok, err = pcall(function()
+            local dialog = plugin:showProgressConflictDialog("hash-visible", local_snapshot, remote_snapshot)
+            dialog.buttons[1][2].callback()
+            assert.are.equal(dialog, UIManager.getLastClosed())
+            assert.is_function(deferred)
+            assert.are.equal(0, jumps)
+            deferred()
+            assert.are.equal(1, jumps)
+            assert.are.equal(42, plugin.ui.view.state.page)
+            assert.are.equal(42, plugin.db:getProgressState("hash-visible").local_current_page)
+            assert.is_truthy(report:find("Visible page: 42", 1, true))
+        end)
+        UIManager.nextTick = original_next_tick
+        assert.is_true(ok, err)
+    end)
+
+    it("does not save remote progress if ReaderView remains on the old PDF page", function()
+        local plugin = newPlugin()
+        plugin.ui.view = { state = { page = 41 } }
+        plugin.ui.paging.current_page = 41
+        function plugin.ui.paging:onGotoPage(page)
+            self.current_page = page
+            return true
+        end
+        local report
+        plugin.file_logger = { saveSyncReport = function(_, value) report = value end }
+        local dialog = plugin:showProgressConflictDialog("hash-stale-view",
+            { fileFormat = "PDF", currentPage = 41 }, { fileFormat = "PDF", currentPage = 42 })
+        dialog.buttons[1][2].callback()
+        assert.is_nil(plugin.db:getProgressState("hash-stale-view"))
+        assert.is_truthy(report:find("Result: failed", 1, true))
+        assert.is_truthy(report:find("Visible page: 41", 1, true))
+        assert.is_truthy(report:find("Target page: 42", 1, true))
+    end)
+
+    it("rejects invalid page numbers without asking KOReader to jump", function()
+        local plugin = newPlugin()
+        local attempts = 0
+        plugin.ui.paging.onGotoPage = function() attempts = attempts + 1 end
+        for _, page in ipairs({0, 1.5, 101, math.huge}) do
+            assert.is_false(plugin:jumpToPage(page))
+        end
+        assert.are.equal(0, attempts)
     end)
 
     it("queues native progress while offline and replays it later", function()
@@ -3332,6 +3473,88 @@ describe("GrimmLink helper methods", function()
         end
     end)
 
+    it("tries the configured Remote URL after a Local transport failure in the same connection test", function()
+        local plugin = newPlugin({
+            server_url = "http://192.168.1.116:8085",
+            remote_url = "http://100.64.10.20:8085",
+        })
+        plugin.api.init = function(api, server_url)
+            if api.server_url ~= server_url then api.session_token = nil end
+            api.server_url = server_url
+        end
+        plugin:refreshApiClient(true)
+        plugin.api.session_token = "local-token"
+        local tested, reports = {}, {}
+        plugin.file_logger = {
+            saveConnectionReport = function(_, report) reports[#reports + 1] = report end,
+        }
+        plugin.api.checkConnection = function(api, _, _, skip_local_health)
+            assert.is_nil(api.fallback_url)
+            tested[#tested + 1] = api.server_url
+            if api.server_url == plugin.server_url then
+                assert.is_true(skip_local_health)
+                assert.are.equal("local-token", api.session_token)
+                return false, "timeout", nil, { transport_error = true }
+            end
+            assert.is_falsy(skip_local_health)
+            assert.is_nil(api.session_token)
+            api.session_token = "remote-token"
+            return true, nil, 200, { connection_stage = "session_create" }
+        end
+
+        assert.is_true(plugin:testConnection(true))
+        assert.same({plugin.server_url, plugin.remote_url}, tested)
+        assert.are.equal("success", plugin.last_connection_test_result)
+        assert.are.equal("fallback", plugin.active_url_source)
+        assert.are.equal("remote-token", plugin.api.session_token)
+        assert.are.equal(1, #reports)
+        assert.is_truthy(reports[1]:find("Route: fallback", 1, true))
+        assert.is_truthy(reports[1]:find("Local attempt: transport failure", 1, true))
+        assert.is_falsy(reports[1]:find(plugin.remote_url, 1, true))
+        assert.is_true(plugin:refreshApiClient())
+        assert.are.equal(plugin.remote_url, plugin.api.server_url)
+        assert.are.equal("remote-token", plugin.api.session_token)
+    end)
+
+    it("reports both routes once when neither Local nor Remote responds", function()
+        local plugin = newPlugin({
+            server_url = "http://192.168.1.116:8085",
+            remote_url = "https://tailnet-router.example",
+        })
+        local tested, reports = {}, {}
+        plugin.api.init = function(api, server_url) api.server_url = server_url end
+        plugin.file_logger = {
+            saveConnectionReport = function(_, report) reports[#reports + 1] = report end,
+        }
+        plugin.api.checkConnection = function(api, _, _, defer_diagnostics)
+            tested[#tested + 1] = { api.server_url, defer_diagnostics }
+            return false, "timeout", nil, { transport_error = true, connection_stage = "session_create" }
+        end
+
+        plugin:testConnection(true)
+        assert.same({{plugin.server_url, true}, {plugin.remote_url, false}}, tested)
+        assert.are.equal("failed", plugin.last_connection_test_result)
+        assert.is_false(plugin._connection_test_running)
+        assert.are.equal(1, #reports)
+        assert.is_truthy(reports[1]:find("Route: fallback", 1, true))
+        assert.is_truthy(reports[1]:find("Local attempt: transport failure", 1, true))
+        assert.is_falsy(reports[1]:find("tailnet-router", 1, true))
+    end)
+
+    it("reports a Local HTTP rejection without trying Remote", function()
+        local plugin = newPlugin({ remote_url = "http://100.64.10.20:8085" })
+        plugin.api.init = function(api, server_url) api.server_url = server_url end
+        local tested = {}
+        plugin.api.checkConnection = function(api)
+            tested[#tested + 1] = api.server_url
+            return false, "Invalid username or MD5 authentication key.", 401
+        end
+        plugin:testConnection(true)
+        assert.same({plugin.server_url}, tested)
+        assert.are.equal("failed", plugin.last_connection_test_result)
+        assert.are.equal("local", plugin.active_url_source)
+    end)
+
     it("returns from Test Connection before auth and keeps the successful session", function()
         local plugin = newPlugin({ canRunAdapterTask = Grimmlink.canRunAdapterTask,
             remote_url = "https://remote.example.com" })
@@ -3385,7 +3608,68 @@ describe("GrimmLink helper methods", function()
         assert.is_truthy(UIManager.getLastShown().title:find("grimmlink-connection.log", 1, true))
     end)
 
-    it("writes the latest connection report to its own .log file", function()
+        it("saves a safe trace for a failed progress pull and keeps the on-screen result", function()
+        local plugin = newPlugin()
+        plugin.current_session = { file_hash = "private-book-hash", file_path = "/books/private.epub" }
+        plugin.active_url_source = "local"
+        local saved
+        plugin.file_logger = {
+            saveSyncReport = function(_, report) saved = report end,
+        }
+        plugin.canRunAdapterTask = function() return true end
+        plugin.getSocketHandoff = function()
+            return { request = function(_, _, _, _, trace)
+                trace("adapter_read", "main_tcp", 20, "connected")
+                trace("adapter_read", "worker_http_inherited", 15000, "timeout")
+                trace("adapter_read", "worker_http_inherited", 1, "private response")
+                return nil, "timeout private-response https://private.example"
+            end }
+        end
+        plugin.api.getProgress = function(api)
+            local _, message = api.request_transport({method = "GET"}, 15)
+            return false, message
+        end
+        plugin:manualPullProgress()
+        assert.is_string(saved)
+        assert.is_truthy(saved:find("Operation: progress_pull", 1, true))
+        assert.is_truthy(saved:find("Result: failed", 1, true))
+        assert.is_truthy(saved:find("adapter_read / main_tcp / 20ms / connected", 1, true))
+        assert.is_truthy(saved:find("adapter_read / worker_http_inherited / 15000ms / timeout", 1, true))
+        assert.is_falsy(saved:find("private", 1, true))
+        assert.is_truthy(table.concat(UIManager.getShownTexts(), " "):find("Try again", 1, true))
+    end)
+
+    it("saves sync reports in their own bounded file", function()
+        local lfs = require("lfs")
+        local logger = dofile("grimmlink_file_logger.lua")
+        local dir = "sync-log-test-" .. tostring(os.time())
+        assert(lfs.mkdir(dir))
+        local sync_path = dir .. "/grimmlink-sync.log"
+        local connection_path = dir .. "/grimmlink-connection.log"
+        local ok, err = pcall(function()
+            local log = logger:new({log_dir = dir, max_sync_bytes = 128})
+            assert.are.equal(connection_path, log:saveConnectionReport("test connection"))
+            assert.are.equal(sync_path, log:saveSyncReport("first sync"))
+            assert.are.equal(sync_path, log:saveSyncReport("second sync"))
+            local file = assert(io.open(sync_path, "rb"))
+            local reports = file:read("*a")
+            file:close()
+            assert.is_truthy(reports:find("first sync", 1, true))
+            assert.is_truthy(reports:find("second sync", 1, true))
+            assert.are.equal(sync_path, log:saveSyncReport(string.rep("x", 80)))
+            assert.is_true(lfs.attributes(sync_path, "size") <= 128)
+            file = assert(io.open(connection_path, "rb"))
+            local connection = file:read("*a")
+            file:close()
+            assert.is_truthy(connection:find("test connection", 1, true))
+        end)
+        os.remove(sync_path)
+        os.remove(connection_path)
+        lfs.rmdir(dir)
+        assert.is_true(ok, err)
+    end)
+
+it("writes the latest connection report to its own .log file", function()
         local lfs = require("lfs")
         local logger = dofile("grimmlink_file_logger.lua")
         local dir = "connection-log-test-" .. tostring(os.time())
@@ -3406,37 +3690,169 @@ describe("GrimmLink helper methods", function()
         assert.is_true(ok, err)
     end)
 
-    it("uses main LuaSocket for the Android Local connection test", function()
+        it("waits for Android Local Test Connection HTTP in a worker", function()
         local plugin = newPlugin()
-        local main_calls = 0
-        plugin.getSocketHandoff = function(_, _, prefer_main)
-            assert.is_true(prefer_main)
-            return { requestInMain = function(_, _, _, trace)
-                main_calls = main_calls + 1
-                trace("session_create", "main_stock_http", 10, 200)
-                return 1, 200
-            end }
+        local pending, worker
+        local original_schedule = UIManager.scheduleIn
+        UIManager.scheduleIn = function(_, _, work) pending[#pending + 1] = work end
+        pending = {}
+        plugin.getSocketHandoff = function()
+            return {
+                supports = function() return true end,
+                request = function(_, timeout, run_worker, _, trace, interactive)
+                    assert.is_true(interactive)
+                    assert.are.equal(15, timeout)
+                    local completed, code = run_worker(function() return 200 end)
+                    assert.is_true(completed)
+                    trace("session_create", "worker_http_inherited", 10, code)
+                    return 1, code
+                end,
+                requestInMain = function() error("HTTP response waited for on UI") end,
+            }
         end
-        plugin.runAdapterTask = function() error("unexpected worker") end
+        plugin.canRunAdapterTask = function() return true end
+        plugin.runAdapterTask = function(_, work, finish)
+            worker = function() finish(true, work()) end
+        end
         plugin.api.checkConnection = function(api)
-            local ok, code = api.request_transport({url = api.server_url}, 30)
+            local ok, code = api.request_transport({url = api.server_url, method = "POST"}, 30)
             return ok ~= nil, {}, code, { connection_stage = "session_create" }
         end
-        assert.is_true(plugin:testConnection(true))
-        assert.are.equal(1, main_calls)
-        assert.are.equal("success", plugin.last_connection_test_result)
-        assert.is_truthy(UIManager.getLastShown().title:find("Transport: Main LuaSocket", 1, true))
+        local ok, err = pcall(function()
+            assert.is_true(plugin:testConnection(true))
+            while #pending > 0 do table.remove(pending, 1)() end
+            assert.is_function(worker)
+            assert.is_true(plugin._connection_test_running)
+            worker()
+            while #pending > 0 do table.remove(pending, 1)() end
+            assert.are.equal("success", plugin.last_connection_test_result)
+            assert.is_truthy(UIManager.getLastShown().title:find("Transport: Socket handoff", 1, true))
+        end)
+        UIManager.scheduleIn = original_schedule
+        assert.is_true(ok, err)
     end)
 
-    it("requests main LuaSocket for both automatic and manual progress pulls", function()
+        it("uses stock LuaSocket only when the worker request could not be sent", function()
+        for _, safe_to_retry in ipairs({true, false}) do
+            local plugin = newPlugin()
+            local main_calls, worker_calls = 0, 0
+            plugin.canRunAdapterTask = function() return true end
+            plugin.getSocketHandoff = function()
+                return {
+                    request = function()
+                        worker_calls = worker_calls + 1
+                        return nil, "timeout", nil, safe_to_retry
+                    end,
+                    requestInMain = function()
+                        main_calls = main_calls + 1
+                        return 1, 200
+                    end,
+                }
+            end
+            local function auth(client)
+                local ok, code = client.request_transport({method = "POST"}, 15)
+                return ok == 1, nil, code
+            end
+            local function finish(success, _, code, details)
+                assert.are.equal(safe_to_retry, success)
+                assert.are.equal(safe_to_retry and 200 or "timeout", code)
+                assert.are.equal(safe_to_retry, details.main_http)
+            end
+            assert.is_true(plugin:runAdapterRequest(auth, finish, nil, true, true))
+            assert.are.equal(1, worker_calls)
+            assert.are.equal(safe_to_retry and 1 or 0, main_calls)
+        end
+    end)
+
+    it("retains auth from the standard worker when the following request fails", function()
+        local plugin = newPlugin()
+        plugin.getSocketHandoff = function() return nil end
+        plugin.api.testAuth = function(api)
+            api.session_token = "worker-session"
+            api.session_expires_at = os.time() + 180
+            return true, {}, 200
+        end
+        plugin:runAdapterRequest(function(api)
+            assert.is_true(api:testAuth())
+            return false, "timeout"
+        end, function(success, message)
+            assert.is_false(success)
+            assert.are.equal("timeout", message)
+            assert.are.equal("worker-session", plugin.api.session_token)
+        end)
+    end)
+
+it("keeps a new session as soon as auth succeeds even if the following request times out", function()
+        local plugin = newPlugin()
+        local api = plugin.api
+        local auth_runs, reads = 0, 0
+        plugin.getSocketHandoff = function()
+            return { request = function(_, _, run_worker)
+                local completed, result = run_worker(function() return 200 end)
+                assert.is_true(completed)
+                return 1, result
+            end }
+        end
+        plugin.runAdapterTask = function(_, work, finish) finish(true, work()) end
+        api.testAuth = function(client)
+            auth_runs = auth_runs + 1
+            client.session_token = "fresh-session"
+            client.session_expires_at = os.time() + 180
+            return true, {}, 200
+        end
+        local results = {}
+        local function pull(client)
+            if not client.session_token then assert.is_true(client:testAuth()) end
+            assert.are.equal("fresh-session", api.session_token)
+            reads = reads + 1
+            if reads == 1 then return false, "timeout" end
+            return true, {}, 200
+        end
+        for _ = 1, 2 do
+            plugin:runAdapterRequest(pull, function(success) results[#results + 1] = success end)
+        end
+        assert.same({false, true}, results)
+        assert.are.equal(1, auth_runs)
+    end)
+
+    it("reuses a failed auth attempt for work that was already queued", function()
+        local plugin = newPlugin()
+        local pending, results, auth_runs = {}, {}, 0
+        local original_schedule = UIManager.scheduleIn
+        UIManager.scheduleIn = function(_, _, work) pending[#pending + 1] = work end
+        plugin.getSocketHandoff = function() return {} end
+        plugin.api.testAuth = function()
+            auth_runs = auth_runs + 1
+            return false, "timeout"
+        end
+        local function pull(client) return client:testAuth() end
+        local function finish(success, response)
+            assert.is_false(success)
+            results[#results + 1] = response
+        end
+        local ok, err = pcall(function()
+            plugin:runAdapterRequest(pull, finish)
+            plugin:runAdapterRequest(pull, finish)
+            while #pending > 0 do table.remove(pending, 1)() end
+            assert.same({"timeout", "timeout"}, results)
+            assert.are.equal(1, auth_runs)
+            plugin:runAdapterRequest(pull, finish)
+            while #pending > 0 do table.remove(pending, 1)() end
+            assert.are.equal(2, auth_runs)
+        end)
+        UIManager.scheduleIn = original_schedule
+        assert.is_true(ok, err)
+    end)
+
+    it("uses the asynchronous HTTP policy for both automatic and manual pulls", function()
         for _, manual in ipairs({false, true}) do
             local plugin = newPlugin()
             local session = { file_hash = "hash-main", file_path = "/books/demo.epub" }
             plugin.current_session = session
             local calls = 0
-            plugin.runAdapterRequest = function(_, _, finish, _, _, prefer_main)
+            plugin.runAdapterRequest = function(_, _, finish, _, _, interactive)
                 calls = calls + 1
-                assert.is_true(prefer_main)
+                assert.is_true(interactive)
                 finish(nil)
             end
             if manual then
@@ -3449,7 +3865,7 @@ describe("GrimmLink helper methods", function()
         end
     end)
 
-    it("runs a socket worker through the scheduler and reuses a queued session", function()
+it("runs a socket worker through the scheduler and reuses a queued session", function()
         local plugin = newPlugin()
         local pending, callbacks, tokens = {}, {}, {}
         local original_schedule = UIManager.scheduleIn

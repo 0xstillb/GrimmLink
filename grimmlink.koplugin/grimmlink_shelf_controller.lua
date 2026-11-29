@@ -518,7 +518,7 @@ function Grimmlink:syncShelfNow(silent, opts)
             if not silent then self:_showSyncCompletionSummary(result) end
             self:_broadcastSyncResult(result)
             if on_complete then pcall(on_complete, result) end
-        end)
+        end, nil, false, false, "shelf_books")
         return nil
     end
 
@@ -1101,7 +1101,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                 logger.warn("GrimmLink: background shelf download failed:", err)
             end
             UIManager:scheduleIn(0.1, startNextDownload)
-        end, trap)
+        end, trap, false, false, "shelf_download")
     end
 
     local function downloadWithoutShell(item)
@@ -1584,7 +1584,7 @@ function Grimmlink:showShelfPicker(force_refresh, requested_type)
 
         self:setShelfListCache(shelf_list)
         self:showShelfPickerDialog(shelf_list, false, nil, requested_type)
-    end)
+    end, nil, false, false, "shelf_list")
 end
 
 function Grimmlink:showShelfTypeChooser(title, on_select)

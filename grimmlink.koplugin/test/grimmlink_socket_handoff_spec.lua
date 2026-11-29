@@ -1,5 +1,5 @@
 describe("Android socket handoff", function()
-    local function exerciseWorker(mode)
+    local function exerciseWorker(mode, auth_session, interactive)
         local names = {"datastorage", "socket", "socket.http", "socket.url"}
         local original, traces, buffer, connect_count, close_count = {}, {}, {}, 0, 0
         local clock, sent, cancelled = 0, false, false
@@ -15,7 +15,10 @@ describe("Android socket handoff", function()
             close = function() close_count = close_count + 1 end,
         }
         local modules = {
-            { getDataDir = function() return "." end },
+            { getDataDir = function()
+                assert.is_false(auth_session == true or interactive == true, "control response must stay in memory")
+                return "."
+            end },
             { tcp = function() return tcp end, gettime = function() clock = clock + 0.1; return clock end },
             { request = function(req)
                 assert.is_false(req.redirect)
@@ -26,7 +29,7 @@ describe("Android socket handoff", function()
                 assert.are.equal(1, req.sink("response"))
                 return 1, 200, {}
             end },
-            { parse = function() return {host = "192.168.1.116", scheme = "http", port = "8085", path = "/healthcheck"} end },
+            { parse = function() return {host = "192.168.1.116", scheme = "http", port = "8085", path = auth_session and "/api/grimmlink/v2/auth/session" or "/healthcheck"} end },
         }
         for i, name in ipairs(names) do
             original[i] = package.loaded[name]
@@ -36,10 +39,11 @@ describe("Android socket handoff", function()
         for i, name in ipairs(names) do package.loaded[name] = original[i] end
         assert.is_true(ok)
         local lfs = require("lfs")
-        local had_cache = lfs.attributes("cache") ~= nil
-        if not had_cache then assert(lfs.mkdir("cache")) end
+        local need_cache = not auth_session and not interactive and lfs.attributes("cache") == nil
+        if need_cache then assert(lfs.mkdir("cache")) end
         local succeeded, result, code = pcall(handoff.request, {
-            url = "http://192.168.1.116:8085/healthcheck", method = "GET",
+            url = "http://192.168.1.116:8085" .. (auth_session and "/api/grimmlink/v2/auth/session" or "/healthcheck"),
+            method = auth_session and "POST" or "GET",
             sink = function(chunk) if chunk then buffer[#buffer + 1] = chunk end; return 1 end,
         }, 4, function(work)
             assert.are.equal(1, connect_count)
@@ -50,8 +54,8 @@ describe("Android socket handoff", function()
             return true, work()
         end, function() return cancelled end, function(label, stage, _, result)
             traces[#traces + 1] = {label, stage, result}
-        end)
-        if not had_cache then lfs.rmdir("cache") end
+        end, interactive)
+        if need_cache then lfs.rmdir("cache") end
         assert.is_true(succeeded, result)
         if mode ~= "success" then
             assert.are.equal(1, close_count)
@@ -65,8 +69,8 @@ describe("Android socket handoff", function()
         assert.is_true(sent)
         assert.same({"response"}, buffer)
         assert.same({
-            {"adapter_health", "main_tcp", "connected"},
-            {"adapter_health", "worker_http_inherited", 200},
+            {auth_session and "session_create" or "adapter_health", "main_tcp", "connected"},
+            {auth_session and "session_create" or "adapter_health", "worker_http_inherited", 200},
         }, traces)
     end
 
@@ -113,6 +117,14 @@ describe("Android socket handoff", function()
 
     it("opens TCP once and sends HTTP over the same connection", function()
         exerciseWorker("success")
+    end)
+
+    it("returns a new session from worker memory without creating a cache file", function()
+        exerciseWorker("success", true)
+    end)
+
+    it("returns an interactive response without accessing the disk cache", function()
+        exerciseWorker("success", false, true)
     end)
 
     it("reports a worker failure when the user did not cancel", function()

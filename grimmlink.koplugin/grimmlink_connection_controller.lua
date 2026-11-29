@@ -412,10 +412,10 @@ function Grimmlink:getTargetDisplayLabel(active_source)
     return self:getActiveSourceLabel(source)
 end
 
-function Grimmlink:getSocketHandoff(api, prefer_main)
+function Grimmlink:getSocketHandoff(api, interactive)
     if SocketHandoff and Device and type(Device.isAndroid) == "function" and Device:isAndroid()
         and UIManager and type(UIManager.scheduleIn) == "function"
-        and (prefer_main or self:canRunAdapterTask())
+        and (interactive or self:canRunAdapterTask())
         and SocketHandoff.supports(api.server_url) then
         return SocketHandoff
     end
@@ -486,7 +486,43 @@ function Grimmlink:runSocketHandoffJob(execute, finish, trap_widget)
     return true
 end
 
-function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fallback, prefer_main)
+local allowedTraceResults = {
+    ["connected"] = true,
+    ["timeout"] = true,
+    ["connection refused"] = true,
+    ["unreachable"] = true,
+    ["connection closed"] = true,
+    ["cancelled"] = true,
+    ["HTTP worker launch failed"] = true,
+    ["HTTP worker did not complete"] = true,
+    ["HTTP worker returned no result"] = true,
+    ["HTTP worker failed"] = true,
+    ["response cache unavailable"] = true,
+    ["control response too large"] = true,
+}
+
+local function reportSyncRequest(log, operation, source, elapsed, outcome, result)
+    if not log or type(log.saveSyncReport) ~= "function" then return end
+    local route = source == "local" or source == "remote" or source == "fallback"
+    local lines = {
+        "GrimmLink sync",
+        "Operation: " .. operation,
+        "Result: " .. outcome,
+        "Route: " .. (route and source or "unknown"),
+        "Duration: " .. elapsed .. "s",
+    }
+    if result then
+        if result.queue_wait then lines[#lines + 1] = "Queue wait: " .. result.queue_wait .. "s" end
+        if result.auth_state then lines[#lines + 1] = "Auth: " .. result.auth_state end
+        if type(result.code) == "number" then lines[#lines + 1] = "HTTP status: " .. result.code end
+        for _, line in ipairs(result.details and result.details.handoff_trace or {}) do
+            lines[#lines + 1] = line
+        end
+    end
+    pcall(log.saveSyncReport, log, table.concat(lines, "\n"))
+end
+
+function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fallback, interactive, operation)
     local api = self.api
     local worker_api = setmetatable({}, getmetatable(api))
     for key, value in pairs(api) do
@@ -497,67 +533,139 @@ function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fall
     end
     local server_url, remote_url = self.server_url, self.remote_url
     local username, password = self.username, self.password
-    local original_token = api.session_token
-    local transport = self:getSocketHandoff(worker_api, prefer_main)
-    local trace = {}
+    local revision = api.session_context_revision
+    local expected_token = api.session_token
+    local previous_attempt = api._last_auth_attempt
+    local transport = self:getSocketHandoff(worker_api, interactive)
+    local trace, used_main_http = {}, false
+    local queued_at, route_source = nowUtc(), self.active_url_source
+
     local function routeStillCurrent()
         return self.api == api and api.server_url == worker_api.server_url
+            and api.session_context_revision == revision
             and self.server_url == server_url and self.remote_url == remote_url
             and self.username == username and self.password == password
     end
+
+    local function adoptSession(token, expires_at)
+        if routeStillCurrent() and api.session_token == expected_token then
+            api.session_token = token
+            api.session_expires_at = expires_at
+            expected_token = token
+        end
+    end
+
     local function execute(run_worker, cancelled)
+        local auth_attempt, auth_state
+        local queue_wait = math.max(0, nowUtc() - queued_at)
+        local original_token = worker_api.session_token
         if transport then
-            -- The previous queued job may have created or cleared this session.
-            if api.server_url == worker_api.server_url then
-                original_token = api.session_token
-                worker_api.session_token = original_token
-                worker_api.session_expires_at = api.session_expires_at
+            if not routeStillCurrent() then return nil end
+            expected_token = api.session_token
+            original_token = expected_token
+            worker_api.session_token = original_token
+            worker_api.session_expires_at = api.session_expires_at
+        end
+
+        if worker_api.hasActiveSession and worker_api:hasActiveSession() then auth_state = "existing session" end
+        local test_auth = worker_api.testAuth
+        if test_auth then
+            worker_api.testAuth = function(client, timeout)
+                local attempt = transport and api._last_auth_attempt
+                -- Work queued before this attempt shares its failure. A new
+                -- user action, or a different fallback route, can try again.
+                if attempt and attempt ~= previous_attempt and not attempt.success
+                    and attempt.fallback_url == client.fallback_url then
+                    auth_state = "shared sign-in failure"
+                    return false, attempt.response, attempt.code, attempt.details
+                end
+                local success, response, code, details = test_auth(client, timeout)
+                auth_state = success and "sign-in succeeded" or "sign-in failed"
+                auth_attempt = {
+                    success = success, response = not success and response or nil,
+                    code = code, details = details, fallback_url = client.fallback_url,
+                }
+                if transport and routeStillCurrent() then
+                    api._last_auth_attempt = auth_attempt
+                    if success and not (details and details.used_fallback) and client.session_token then
+                        adoptSession(client.session_token, client.session_expires_at)
+                    end
+                end
+                return success, response, code, details
             end
+        end
+
+        if transport then
             worker_api.request_transport = function(req, timeout)
                 if not routeStillCurrent() then
                     return nil, "connection settings changed"
                 end
                 local function record(label, stage, ms, result)
                     if #trace >= 20 then table.remove(trace, 1) end
-                    local line = string.format("%s / %s / %dms / %s", label, stage, ms, tostring(result))
+                    local status = type(result) == "number" or allowedTraceResults[result]
+                    local line = string.format("%s / %s / %dms / %s",
+                        label, stage, ms, status and tostring(result) or "request failed")
                     trace[#trace + 1] = line
                     self:logDbg("GrimmLink transport:", line)
                 end
-                if prefer_main and (not transport.supports or transport.supports(req.url)) then
-                    -- Let the loading message and input loop run before every socket call.
-                    coroutine.yield("continue")
-                    if not routeStillCurrent() then
-                        return nil, "connection settings changed"
-                    end
-                    return transport.requestInMain(req, timeout, cancelled, record)
+                -- Paint the loading message and handle input before opening the socket.
+                coroutine.yield("continue")
+                if cancelled() or not routeStillCurrent() then
+                    return nil, "cancelled"
                 end
-                return transport.request(req, timeout, run_worker, cancelled, record)
+                local can_use_main = interactive and (not transport.supports or transport.supports(req.url))
+                if not can_use_main or self:canRunAdapterTask() then
+                    local budget = interactive and math.min(timeout, 15) or timeout
+                    local result, code, headers, safe_to_retry = transport.request(
+                        req, budget, run_worker, cancelled, record, interactive)
+                    if not safe_to_retry or not can_use_main or cancelled() or not routeStillCurrent() then
+                        return result, code, headers
+                    end
+                    -- This failure occurred before the HTTP request was sent.
+                    coroutine.yield("continue")
+                end
+                if cancelled() or not routeStillCurrent() then
+                    return nil, "cancelled"
+                end
+                used_main_http = true
+                return transport.requestInMain(req, timeout, cancelled, record)
             end
         end
+
         local success, response, code, details = request(worker_api)
         if not success then response = safeToString(response) end
         if transport then
             details = details or {}
             details.handoff_trace = trace
-            details.main_http = prefer_main == true
+            details.main_http = used_main_http
         end
         return {
             success = success, response = response, code = code, details = details,
+            queue_wait = queue_wait, auth_state = auth_state,
             session_token = worker_api.session_token, session_expires_at = worker_api.session_expires_at,
             session_cleared = original_token ~= nil and worker_api.session_token == nil,
+            auth_succeeded = auth_attempt and auth_attempt.success,
+            session_from_fallback = auth_attempt and auth_attempt.details and auth_attempt.details.used_fallback,
         }
     end
+
     local function finish(completed, result)
-        if not completed or not routeStillCurrent() then
+        local active = routeStillCurrent()
+        if operation then
+            local outcome = not active and "settings changed" or not completed and "cancelled"
+                or result and result.success and "success" or "failed"
+            reportSyncRequest(self.file_logger, operation, route_source, math.max(0, nowUtc() - queued_at),
+                outcome, result)
+        end
+        if not completed or not active then
             return on_done(nil)
         end
         if not result then
             return on_done(false, _("Background Adapter request returned no result"))
         end
-        if api.session_token == original_token and not (result.details and result.details.used_fallback)
-            and (result.success or result.session_cleared) then
-            api.session_token = result.session_token
-            api.session_expires_at = result.session_expires_at
+        if result.session_cleared or (not result.session_from_fallback and (result.auth_succeeded
+            or (result.success and not (result.details and result.details.used_fallback)))) then
+            adoptSession(result.session_token, result.session_expires_at)
         end
         return on_done(result.success, result.response, result.code, result.details)
     end
@@ -585,11 +693,23 @@ local function buildShareableConnectionReport(success, elapsed, source, code, de
     if type(category) == "string" and category:match("^[a-z0-9_]+$") then
         lines[#lines + 1] = "Failure: " .. category
     end
+    if details.local_attempt then
+        lines[#lines + 1] = "Local attempt: transport failure"
+        for _, trace in ipairs(details.local_attempt.handoff_trace or {}) do
+            lines[#lines + 1] = "local / " .. trace
+        end
+    end
     for _, trace in ipairs(details.handoff_trace or {}) do lines[#lines + 1] = trace end
     return table.concat(lines, "\n")
 end
 
+local function rememberLocalConnectionFailure(plugin)
+    local cooldown = math.max(1, tonumber(plugin.local_fail_cooldown_seconds) or 60)
+    plugin._local_fail_cooldown_until = nowUtc() + cooldown
+end
+
 function Grimmlink:testConnection(diagnostics_mode)
+    if self._connection_test_running then return false end
     local show_diagnostics = diagnostics_mode == true
     if not self:requireReady({ require_api = true }) then
         return false
@@ -607,32 +727,53 @@ function Grimmlink:testConnection(diagnostics_mode)
         return false
     end
 
-    local tested_url = safeToString(self.active_url or self.server_url):gsub("/$", "")
-    local current_ssid = self.last_resolved_ssid or self:getCurrentSSID()
-    local active_source = self.active_url_source or "unknown"
-    if self._connection_test_running then return false end
     self._connection_test_running = true
-    local route_reason = self.last_url_switch_reason
     local loading_widget = InfoMessage:new{
         text = _("Testing connection..."),
         timeout = 120,
     }
     UIManager:show(loading_widget)
     local started_at = nowUtc()
-    return self:runAdapterRequest(function(api)
-        return api:checkConnection(30, 12)
-    end, function(success, response, code, details)
-        self._connection_test_running = false
-        loading_widget.dismiss_callback = nil
-        UIManager:close(loading_widget)
-        if success == nil then return false end
-        return self:reportConnectionTest(show_diagnostics, tested_url, current_ssid, active_source,
-            route_reason, started_at, success, response, code, details)
-    end, loading_widget, true, true)
+
+    local function testActiveRoute(local_attempt)
+        local tested_url = normalizeConnectionUrl(self.active_url or self.server_url)
+        local current_ssid = self.last_resolved_ssid or self:getCurrentSSID()
+        local active_source = self.active_url_source or "unknown"
+        local route_reason = self.last_url_switch_reason
+        local remote_url = normalizeConnectionUrl(self.remote_url)
+        local can_fallback = not local_attempt and active_source == "local"
+            and remote_url ~= "" and remote_url ~= tested_url
+
+        return self:runAdapterRequest(function(api)
+            return api:checkConnection(30, 12, can_fallback)
+        end, function(success, response, code, details)
+            if success == false and can_fallback and not code and details and details.transport_error then
+                rememberLocalConnectionFailure(self)
+                if self:refreshApiClient(true) and self.active_url == remote_url then
+                    return testActiveRoute(details)
+                end
+            end
+
+            self._connection_test_running = false
+            loading_widget.dismiss_callback = nil
+            UIManager:close(loading_widget)
+            if success == nil then return false end
+            if local_attempt then
+                details = details or {}
+                details.local_attempt = local_attempt
+            end
+            return self:reportConnectionTest(show_diagnostics, tested_url, current_ssid, active_source,
+                route_reason, started_at, success, response, code, details)
+        end, loading_widget, true, true)
+    end
+    return testActiveRoute()
 end
 
 function Grimmlink:showConnectionReport(text, details, timeout, report)
     local trace = details and details.handoff_trace
+    if details and details.local_attempt then
+        text = text .. "\n\n" .. _("Local URL did not respond. Tried Remote URL.")
+    end
     local log = self.file_logger
     local can_save = report and log and type(log.saveConnectionReport) == "function"
     local function save()
@@ -713,8 +854,7 @@ function Grimmlink:reportConnectionTest(show_diagnostics, tested_url, current_ss
             or diagnosed.category == "no_route_to_host"
             or diagnosed.category == "dns_failed"
         if is_local_connectivity_issue then
-            local cooldown_seconds = tonumber(self.local_fail_cooldown_seconds) or 60
-            self._local_fail_cooldown_until = nowUtc() + cooldown_seconds
+            rememberLocalConnectionFailure(self)
         end
     end
     self.last_connection_test_at = nowUtc()

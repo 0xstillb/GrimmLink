@@ -144,12 +144,13 @@ function Grimmlink:getCurrentPageInfo()
         return nil, nil
     end
 
-    local current_page = nil
-    if self.view and self.view.state and self.view.state.page then
+    local paging = self.ui and self.ui.paging
+    local current_page = paging and tonumber(paging.current_page)
+    if current_page == nil and self.view and self.view.state and self.view.state.page then
         current_page = tonumber(self.view.state.page)
     end
-    if current_page == nil and self.ui and self.ui.paging then
-        current_page = safeMethodCall(self.ui.paging, "getCurrentPage")
+    if current_page == nil and paging then
+        current_page = safeMethodCall(paging, "getCurrentPage")
     end
     if current_page == nil then
         current_page = safeMethodCall(document, "getCurrentPage")
@@ -470,53 +471,55 @@ function Grimmlink:getRemotePageTarget(remote_snapshot)
     return nil
 end
 
-function Grimmlink:jumpToPage(page_number)
+local function isPdfSnapshot(plugin, snapshot)
+    return plugin:normalizeFormatToken(snapshot.fileFormat) == "PDF"
+        or plugin:normalizeFormatToken(snapshot.bookType) == "PDF"
+        or plugin:getBookType(snapshot.file_path) == "PDF"
+end
+
+local function visiblePdfPage(plugin)
+    local view = plugin.ui and plugin.ui.view
+    return view and view.state and tonumber(view.state.page)
+end
+
+function Grimmlink:jumpToPage(page_number, require_visible)
     local page = tonumber(page_number)
-    if not page then
+    if not page or page < 1 or page >= math.huge or page % 1 ~= 0 then
         return false
     end
 
-    local function pageReached(expected_page)
-        local current_page = select(1, self:getCurrentPageInfo())
-        if current_page == nil then
-            return false
-        end
-        return math.abs((tonumber(current_page) or 0) - expected_page) <= 1
+    local current, total = self:getCurrentPageInfo()
+    if total and total > 0 and page > total then return false end
+    local function pageReached(current_page)
+        current_page = current_page or self:getCurrentPageInfo()
+        local visible_page = require_visible and visiblePdfPage(self)
+        return current_page == page and (not visible_page or visible_page == page)
     end
+    if pageReached(current) then return true end
 
-    if pageReached(page) then
-        return true
+    local ui = self.ui
+    if not ui then return false end
+    safeMethodCall(ui.link, "addCurrentLocationToStack")
+    if require_visible then
+        local result, ok = safeMethodCall(ui.paging, "onGotoPage", page)
+        if ok and result ~= false then return pageReached() end
     end
+    local event_result, event_ok = safeDispatchEvent(ui, "GotoPage", page)
+    if event_ok and event_result ~= false and pageReached() then return true end
 
     local candidates = {
-        { self.ui and self.ui.paging, "onGotoPage" },
-        { self.ui and self.ui.paging, "gotoPage" },
-        { self.ui and self.ui.paging, "goToPage" },
-        { self.ui, "onGotoPage" },
-        { self.ui and self.ui.document, "gotoPage" },
-        { self.ui and self.ui.document, "goToPage" },
-        { self.ui and self.ui.rolling, "gotoPage" },
-        { self.ui and self.ui.rolling, "goToPage" },
+        { ui.paging, "onGotoPage" },
+        { ui.paging, "gotoPage" },
+        { ui.paging, "goToPage" },
+        { ui, "onGotoPage" },
+        { ui.document, "gotoPage" },
+        { ui.document, "goToPage" },
+        { ui.rolling, "gotoPage" },
+        { ui.rolling, "goToPage" },
     }
-
-    local page_values = { page }
-    if page > 1 then
-        page_values[#page_values + 1] = page - 1
-    end
-
-    for _, target_page in ipairs(page_values) do
-        safeMethodCall(self.ui and self.ui.link, "addCurrentLocationToStack")
-        local event_result, event_ok = safeDispatchEvent(self.ui, "GotoPage", target_page)
-        if event_ok and event_result ~= false and pageReached(page) then
-            return true
-        end
-
-        for _, candidate in ipairs(candidates) do
-            local result, ok = safeMethodCall(candidate[1], candidate[2], target_page)
-            if ok and result ~= false and pageReached(page) then
-                return true
-            end
-        end
+    for _, candidate in ipairs(candidates) do
+        local result, ok = safeMethodCall(candidate[1], candidate[2], page)
+        if ok and result ~= false and pageReached() then return true end
     end
 
     return false
@@ -577,9 +580,18 @@ function Grimmlink:applyRemoteProgress(remote_snapshot)
     self._last_progress_apply_error = nil
     local file_format = remote_snapshot.fileFormat and tostring(remote_snapshot.fileFormat):upper() or nil
     local book_type = remote_snapshot.bookType or file_format
-    local is_reflowable = self:isReflowableFormat(remote_snapshot.file_path, book_type, file_format)
+    if isPdfSnapshot(self, remote_snapshot) then
+        local page = self:getRemotePageTarget(remote_snapshot)
+        if not page then
+            self._last_progress_apply_error = _("Remote progress did not include a PDF page.")
+            return false
+        end
+        if self:jumpToPage(page, true) then return true end
+        self._last_progress_apply_error = T(_("Failed to jump to remote PDF page %1"), tostring(page))
+        return false
+    end
 
-    if is_reflowable then
+    if self:isReflowableFormat(remote_snapshot.file_path, book_type, file_format) then
         local location_value = isNonEmpty(remote_snapshot.location) and tostring(remote_snapshot.location) or nil
         local progress_value = isNonEmpty(remote_snapshot.progress) and tostring(remote_snapshot.progress) or nil
         local location_is_native = location_value and not isNumericOnlyToken(location_value)
@@ -594,11 +606,6 @@ function Grimmlink:applyRemoteProgress(remote_snapshot)
             return true
         end
         return false
-    end
-
-    local target_page = self:getRemotePageTarget(remote_snapshot)
-    if file_format == "PDF" and target_page and self:jumpToPage(target_page) then
-        return true
     end
 
     if isNonEmpty(remote_snapshot.location) and self:jumpToLocation(remote_snapshot.location) then
@@ -620,12 +627,18 @@ function Grimmlink:applyRemoteProgress(remote_snapshot)
     return false
 end
 
+local function progressPageLabel(snapshot)
+    if not snapshot.currentPage then return _("unknown") end
+    if not snapshot.totalPages then return tostring(snapshot.currentPage) end
+    return string.format("%s / %s", snapshot.currentPage, snapshot.totalPages)
+end
+
 function Grimmlink:progressLabel(snapshot)
     if not snapshot then
         return _("unknown")
     end
     local percent = snapshot.percentage and string.format("%.1f%%", snapshot.percentage) or _("unknown")
-    local page = snapshot.currentPage and snapshot.totalPages and string.format("%s / %s", snapshot.currentPage, snapshot.totalPages) or _("unknown")
+    local page = progressPageLabel(snapshot)
     return T(_("%1, page %2"), percent, page)
 end
 
@@ -642,12 +655,8 @@ end
 function Grimmlink:buildConflictDialogText(local_snapshot, remote_snapshot)
     local local_percent = local_snapshot.percentage and string.format("%.1f%%", local_snapshot.percentage) or _("unknown")
     local remote_percent = remote_snapshot.percentage and string.format("%.1f%%", remote_snapshot.percentage) or _("unknown")
-    local local_page = local_snapshot.currentPage and local_snapshot.totalPages
-        and string.format("%s / %s", local_snapshot.currentPage, local_snapshot.totalPages)
-        or _("unknown")
-    local remote_page = remote_snapshot.currentPage and remote_snapshot.totalPages
-        and string.format("%s / %s", remote_snapshot.currentPage, remote_snapshot.totalPages)
-        or _("unknown")
+    local local_page = progressPageLabel(local_snapshot)
+    local remote_page = progressPageLabel(remote_snapshot)
     return table.concat({
         _("Found different reading positions"),
         "",
@@ -680,15 +689,38 @@ function Grimmlink:showProgressConflictDialog(file_hash, local_snapshot, remote_
             self._progress_conflict_dialog = nil
         end
     end
-    local remote_action = function()
-        close_dialog()
-        if self:applyRemoteProgress(remote_snapshot) then
+    local session = self.current_session
+    local document = self.ui and self.ui.document
+    local is_pdf = isPdfSnapshot(self, remote_snapshot)
+    local function apply_remote()
+        if self.current_session ~= session or not self.ui or self.ui.document ~= document then return end
+        local applied = self:applyRemoteProgress(remote_snapshot)
+        if is_pdf and self.file_logger and type(self.file_logger.saveSyncReport) == "function" then
+            local report = table.concat({
+                "GrimmLink sync",
+                "Operation: pdf_jump",
+                "Result: " .. (applied and "success" or "failed"),
+                "Target page: " .. tostring(self:getRemotePageTarget(remote_snapshot) or "unknown"),
+                "Paging state: " .. tostring(self:getCurrentPageInfo() or "unknown"),
+                "Visible page: " .. tostring(visiblePdfPage(self) or "unknown"),
+            }, "\n")
+            pcall(self.file_logger.saveSyncReport, self.file_logger, report)
+        end
+        if applied then
             self:rememberRemoteSnapshot(file_hash, remote_snapshot, "remote-use")
             self:rememberLocalSnapshot(file_hash, remote_snapshot, "remote-use")
         else
             local message = self._last_progress_apply_error or _("Failed to jump to remote position")
             self._last_progress_apply_error = nil
             self:showMessage(message, 4)
+        end
+    end
+    local function remote_action()
+        close_dialog()
+        if is_pdf and UIManager and type(UIManager.nextTick) == "function" then
+            UIManager:nextTick(apply_remote)
+        else
+            apply_remote()
         end
     end
     local local_action = function()
@@ -1097,7 +1129,29 @@ function Grimmlink:finishProgressPull(context, state, response, code, manual, al
         else
             show_conflict_dialog()
         end
+    elseif manual then
+        self:showMessage(_("Reading progress is already up to date"), 3)
     end
+end
+
+local function showProgressPullWait(pending)
+    if pending.loading_widget or not InfoMessage or not UIManager then return end
+    local widget = InfoMessage:new{ text = _("Pulling remote progress...") }
+    pending.dismissed = false
+    pending.loading_widget = widget
+    widget.dismiss_callback = function()
+        pending.loading_widget = nil
+        pending.dismissed = true
+    end
+    UIManager:show(widget)
+end
+
+local function closeProgressPullWait(pending)
+    local widget = pending.loading_widget
+    if not widget then return end
+    pending.loading_widget = nil
+    widget.dismiss_callback = nil
+    UIManager:close(widget)
 end
 
 function Grimmlink:startProgressPull(context, manual, on_done)
@@ -1109,6 +1163,7 @@ function Grimmlink:startProgressPull(context, manual, on_done)
         local pending = session.progress_pull
         pending.manual = pending.manual or manual
         pending.on_done = pending.on_done or on_done
+        if manual then showProgressPullWait(pending) end
         return true
     end
     -- Progress is keyed by the content hash. A cached/resolved book ID is useful
@@ -1142,23 +1197,23 @@ function Grimmlink:startProgressPull(context, manual, on_done)
     end
 
     local state = self.db:getProgressState(context.file_hash)
-    local timeout = math.max(tonumber(self.api.timeout) or 25, 10)
+    local timeout = math.max(tonumber(self.api.timeout) or 25, 15)
     local pending = { manual = manual, on_done = on_done }
     session.progress_pull = pending
-    local loading_widget
-    if manual and InfoMessage and UIManager and self:getSocketHandoff(self.api, true) then
-        loading_widget = InfoMessage:new{ text = _("Pulling remote progress..."), timeout = 30 }
-        UIManager:show(loading_widget)
-    end
+    if manual then showProgressPullWait(pending) end
     self:runAdapterRequest(function(api)
         return api:getProgress(context.file_hash, timeout)
     end, function(success, response, code)
-        if loading_widget then UIManager:close(loading_widget) end
+        closeProgressPullWait(pending)
         if session.progress_pull ~= pending then
             return
         end
         session.progress_pull = nil
         if self.current_session ~= session then
+            return
+        end
+        if pending.dismissed then
+            if pending.on_done then pending.on_done() end
             return
         end
         if success == false then
@@ -1167,6 +1222,8 @@ function Grimmlink:startProgressPull(context, manual, on_done)
             if pending.manual then
                 if api_error_class == "permanent_not_found" then
                     self:showMessage(_("No remote progress found for this book"), 3)
+                elseif safeToString(response):lower():find("timeout", 1, true) then
+                    self:showMessage(_("Remote progress timed out. Try again."), 4)
                 else
                     self:showMessage(T(_("Remote progress fetch failed:\n%1"), safeToString(response)), 4)
                 end
@@ -1177,7 +1234,7 @@ function Grimmlink:startProgressPull(context, manual, on_done)
         if pending.on_done then
             pending.on_done()
         end
-    end, loading_widget, false, true)
+    end, nil, false, true, "progress_pull")
     return true
 end
 

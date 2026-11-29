@@ -314,26 +314,42 @@ Open the GrimmLink settings menu and configure the connection to your GrimmLink 
 
 `Test Connection` reuses the current Adapter session for a read-only
 authenticated request. If it has no usable session or the Adapter rejects the
-token as expired, it requests a new session. Diagnostics identifies the step
-that ran and checks `/healthcheck` separately when the authenticated request
+token as expired, it requests a new session. If the Local URL has a transport
+failure and a different Remote URL is configured, the same test tries that
+Remote URL. Each route uses its own sign-in. The connection report identifies
+the fallback. The saved log omits both URLs. Diagnostics identifies the
+step that ran and checks `/healthcheck` separately when the authenticated request
 fails without an HTTP response. The worker transport can also check direct TCP
 reachability if both requests time out.
 
+GrimmLink keeps a valid Adapter session in memory even when the request that
+follows sign in fails. Direct IPv4 HTTP requests on Android share the session
+across queued work. Requests already queued when a sign in fails share that
+result. A new action can try to sign in again.
+
 For direct IPv4 HTTP on Android, Test Connection and remote progress pulls
-use LuaSocket in the main KOReader process with a socket timeout of up to
-three seconds. The UI processes input between requests. Shelf Sync opens the
-TCP connection in KOReader and uses a worker for the HTTP exchange and long
-transfers. Other routes use the existing worker transport when available.
+open TCP in KOReader with a short timeout and let a worker wait for the HTTP
+response for up to 15 seconds per request. Shelf Sync uses a worker for long
+transfers. If the connection or worker cannot start, Test Connection and
+progress pulls can try standard LuaSocket with a three-second socket timeout.
+Sign-in and progress responses stay in memory during the worker exchange.
 Each completed connection test saves the latest result to
 `grimmlink-connection.log` in KOReader's data folder and displays the path.
+Pull Progress and the Shelf Sync worker also save recent request results to
+`grimmlink-sync.log` in the same folder. The reports include route, timing,
+sign-in status, and HTTP status. PDF jumps record the target and visible page.
+The reports omit server URLs, book identifiers, and response bodies.
 
 When Auto pull on open is enabled, GrimmLink checks remote progress by content
 hash each time a tracked book opens while online.
 A newer or conflicting remote position opens the progress dialog.
-From the reader menu, **Pull Remote Progress** also offers the remote position
-when the local position is newer. Pulls for the same open book share an active
-request. The comparison uses saved locations or the configured page and
-percentage thresholds, depending on the book format.
+From the reader menu, **Pull Remote Progress** shows a waiting message and
+offers the remote position when it differs, including when the local position
+is newer. For PDFs, **Use Remote** jumps to the exact saved page. Pulls for
+the same open book share an active request. If a request
+times out, you can try again from the reader menu. The comparison uses saved
+locations or the configured page and percentage thresholds, depending on the
+book format.
 
 ### ✅ Recommended settings
 
