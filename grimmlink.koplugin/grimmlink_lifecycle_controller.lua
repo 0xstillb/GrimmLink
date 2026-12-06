@@ -30,9 +30,9 @@ function Grimmlink:registerDispatcherActions()
         return
     end
     pcall(function()
-        Dispatcher:registerAction("GrimmLinkSyncPending", { title = "GrimmLink Sync Pending", category = "none" })
-        Dispatcher:registerAction("GrimmLinkTestConnection", { title = "GrimmLink Test Connection", category = "none" })
-        Dispatcher:registerAction("GrimmLinkSyncShelf", { title = "GrimmLink Sync Shelf", category = "none" })
+        Dispatcher:registerAction("GrimmLinkSyncPending", { title = "GrimmLink Sync Pending", category = "none", event = "GrimmLinkSyncPending", general = true })
+        Dispatcher:registerAction("GrimmLinkTestConnection", { title = "GrimmLink Test Connection", category = "none", event = "GrimmLinkTestConnection", general = true })
+        Dispatcher:registerAction("GrimmLinkSyncShelf", { title = "GrimmLink Sync Shelf", category = "none", event = "GrimmLinkSyncShelf", general = true })
     end)
 end
 

@@ -149,6 +149,14 @@ the file. Interrupted downloads are discarded and can be retried.
 
 Shelf sync loads every Adapter page in the background and stops before applying changes if a page is missing or its boundary changes. This keeps a slow or incomplete response from freezing KOReader or causing a partial shelf update. Shelf sync is designed to keep Grimmory as the source of truth while making selected books available locally on the device.
 
+### Quick Actions and gestures
+
+GrimmLink registers **GrimmLink Sync Shelf**, **GrimmLink Sync Pending**, and
+**GrimmLink Test Connection** as KOReader system actions. In SimpleUI, create a
+custom Quick Action and choose **System Actions**, then select the desired
+GrimmLink action. You can also assign these actions to KOReader gestures. The
+exact menu labels may vary with the SimpleUI version and translation.
+
 ---
 
 ### 🗑️ Safe Delete Policy

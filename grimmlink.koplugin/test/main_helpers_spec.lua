@@ -4098,6 +4098,29 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.are.equal("GrimmLink Sync Shelf", Dispatcher.registered_actions.GrimmLinkSyncShelf.title)
     end)
 
+    it("exposes callable system actions for SimpleUI and KOReader gestures", function()
+        Dispatcher.registered_actions = {}
+        local plugin = newPlugin()
+        local calls = {}
+        plugin.syncPendingNow = function(_, silent) calls.pending = silent == false end
+        plugin.testConnection = function() calls.connection = true end
+        plugin.syncShelfNow = function(_, silent) calls.shelf = silent == false end
+        plugin.runAfterUiSettles = function(_, callback) callback() end
+        plugin:registerDispatcherActions()
+
+        -- SimpleUI includes registered 'none' actions; KOReader dispatches
+        -- their event to the corresponding on<Event> handler.
+        for _, id in ipairs({"GrimmLinkSyncPending", "GrimmLinkTestConnection", "GrimmLinkSyncShelf"}) do
+            local action = Dispatcher.registered_actions[id]
+            assert.are.equal("none", action.category)
+            assert.are.equal(id, action.event)
+            assert.is_true(action.general)
+            assert.is_function(plugin["on" .. action.event])
+            plugin["on" .. action.event](plugin)
+        end
+        assert.same({ pending = true, connection = true, shelf = true }, calls)
+    end)
+
     it("fills missing PDF Book Information from the synced shelf", function()
         local plugin = newPlugin()
         plugin.enabled = true
