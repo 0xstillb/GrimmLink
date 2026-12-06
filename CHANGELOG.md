@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+# [v3.0.8]
+
 - Retry the Local URL when Test Connection is pressed, even during Remote fallback cooldown, and return to Local after a successful test.
 
 # [v3.0.7]
