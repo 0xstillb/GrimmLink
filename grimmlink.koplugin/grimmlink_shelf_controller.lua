@@ -130,6 +130,108 @@ function Grimmlink:_confirmCancelSync()
 end
 
 -- Multi-line completion summary.
+function Grimmlink:_recordShelfBookIssue(result, item, reason, display_error)
+    result.errors = type(result.errors) == "table" and result.errors or {}
+    result.errors[#result.errors + 1] = safeToString(display_error or reason or _("Unknown error"))
+    result.book_issues = type(result.book_issues) == "table" and result.book_issues or {}
+    result.book_issues[#result.errors] = {
+        title = item and safeToString(item.title or (item.book and item.book.title) or ""),
+        book_id = item and item.book_id,
+        reason = safeToString(reason or _("Unknown error")),
+    }
+end
+
+function Grimmlink:_shelfIssueExplanation(reason)
+    local text = safeToString(reason or "")
+    local lowered = text:lower()
+    local code = tonumber(lowered:match("http%s*:?%s*(%d%d%d)"))
+    if lowered:find("invalid filename", 1, true) then
+        return _("The book filename could not be used. Check the book title and filename in Grimmory, then sync again.")
+    elseif lowered:find("missing bookid", 1, true) then
+        return _("The shelf entry has no book identifier. Refresh the shelf in Grimmory, then sync again.")
+    elseif lowered:find("failed to delete local", 1, true) then
+        return _("The local book could not be removed. Check the storage connection and permissions, then sync again.")
+    elseif code == 502 then
+        return _("HTTP 502: The server could not complete the download. Check Adapter and Grimmory logs, then try downloading this book directly from Grimmory.")
+    elseif code == 503 or code == 504 then
+        return T(_("HTTP %1: The server is unavailable or did not respond in time. Check Adapter and Grimmory, then try again."), code)
+    elseif code == 401 then
+        return _("HTTP 401: Authentication failed. Check the GrimmLink account and connection settings.")
+    elseif code == 403 then
+        return _("HTTP 403: Access was denied. Check the account's permission to access this book.")
+    elseif code == 404 then
+        return _("HTTP 404: The requested book or download endpoint was not found. Check the book in Grimmory and the Adapter URL.")
+    elseif code then
+        return T(_("HTTP %1: The server rejected the download. Check the Adapter and Grimmory logs."), code)
+    elseif lowered:find("insufficient storage", 1, true) then
+        return text
+    elseif lowered:find("timeout", 1, true) or lowered:find("timed out", 1, true) then
+        return _("The download timed out. Check the connection and server, then try again.")
+    elseif lowered:find("connection refused", 1, true) then
+        return _("The server refused the connection. Check that the Adapter is running and reachable.")
+    elseif lowered:find("dns", 1, true) then
+        return _("The server name could not be resolved. Check the configured URL and network.")
+    elseif lowered:find("http error", 1, true) then
+        return _("The download returned an HTTP error, but its status code was not available. Check Adapter and Grimmory logs.")
+    elseif text ~= "" then
+        return text
+    end
+    return _("The download failed. Check the connection and Adapter logs, then try again.")
+end
+
+function Grimmlink:_showShelfSyncIssues(result, page)
+    local errors = type(result.errors) == "table" and result.errors or {}
+    local book_issues = type(result.book_issues) == "table" and result.book_issues or {}
+    local per_page = 5
+    local pages = math.max(1, math.ceil(#errors / per_page))
+    page = math.max(1, math.min(tonumber(page) or 1, pages))
+    local first = (page - 1) * per_page + 1
+    local last = math.min(first + per_page - 1, #errors)
+    local buttons = {}
+    local dialog
+    for index = first, last do
+        local issue = book_issues[index]
+        local label = issue and (type(issue.title) == "string" and issue.title ~= "" and issue.title
+            or T(_("Book #%1"), safeToString(issue.book_id or "?")))
+            or T(_("Other sync issue %1"), index)
+        local detail = issue and (label .. "\n\n" .. self:_shelfIssueExplanation(issue.reason))
+            or safeToString(errors[index])
+        buttons[#buttons + 1] = {{ text = label, callback = function()
+            UIManager:show(InfoMessage:new{ text = detail })
+        end }}
+    end
+    local controls = {}
+    if page > 1 then controls[#controls + 1] = { text = _("Previous"), callback = function()
+        UIManager:close(dialog)
+        self:_showShelfSyncIssues(result, page - 1)
+    end } end
+    controls[#controls + 1] = { text = _("Close"), callback = function() UIManager:close(dialog) end }
+    if page < pages then controls[#controls + 1] = { text = _("Next"), callback = function()
+        UIManager:close(dialog)
+        self:_showShelfSyncIssues(result, page + 1)
+    end } end
+    buttons[#buttons + 1] = controls
+    dialog = ButtonDialog:new{ title = T(_("Shelf sync issues: %1-%2 of %3"), first, last, #errors), buttons = buttons }
+    UIManager:show(dialog)
+end
+
+function Grimmlink:_combineShelfSyncSummaries(previous, current)
+    if not previous then return current end
+    local combined = { synced = 0, skipped = 0, failed = 0, deleted = 0, errors = {}, book_issues = {} }
+    for _, source in ipairs({ previous, current }) do
+        for _, key in ipairs({ "synced", "skipped", "failed", "deleted" }) do
+            combined[key] = combined[key] + (tonumber(source[key]) or 0)
+        end
+        for index, err in ipairs(source.errors or {}) do
+            combined.errors[#combined.errors + 1] = err
+            local issue = source.book_issues and source.book_issues[index]
+            if issue then combined.book_issues[#combined.errors] = issue end
+        end
+    end
+    combined.cancelled = current.cancelled
+    return combined
+end
+
 function Grimmlink:_showSyncCompletionSummary(result)
     self:_closeSyncProgress()
     local lines = {}
@@ -142,7 +244,7 @@ function Grimmlink:_showSyncCompletionSummary(result)
 
     if result.cancelled then
         lines[#lines + 1] = _("Shelf Sync Cancelled")
-    elseif errors_count > 0 then
+    elseif errors_count > 0 or failed > 0 then
         lines[#lines + 1] = _("Shelf Sync Completed with Errors")
     else
         lines[#lines + 1] = _("Shelf Sync Complete")
@@ -171,13 +273,23 @@ function Grimmlink:_showSyncCompletionSummary(result)
         end
     end
 
-    if type(result.errors) == "table" and #result.errors > 0 then
+    if errors_count > 0 and ButtonDialog then
+        local dialog
+        dialog = ButtonDialog:new{
+            title = table.concat(lines, "\n"),
+            buttons = {{
+                { text = T(_("View issues (%1)"), errors_count), callback = function()
+                    UIManager:close(dialog)
+                    self:_showShelfSyncIssues(result, 1)
+                end },
+                { text = _("Close"), callback = function() UIManager:close(dialog) end },
+            }},
+        }
+        UIManager:show(dialog)
+        return
+    elseif errors_count > 0 then
         lines[#lines + 1] = ""
-        local first_err = safeToString(result.errors[1] or "")
-        if #first_err > 120 then first_err = first_err:sub(1, 120) .. "..." end
-        if first_err ~= "" then
-            lines[#lines + 1] = first_err
-        end
+        lines[#lines + 1] = safeToString(result.errors[1] or "")
     end
     UIManager:show(InfoMessage:new{
         text    = table.concat(lines, "\n"),
@@ -381,6 +493,10 @@ function Grimmlink:syncShelfNow(silent, opts)
     local selection_override = type(opts.selection_override) == "table" and opts.selection_override or nil
     local suppress_completion_summary = opts.suppress_completion_summary == true
     local on_complete = type(opts.on_complete) == "function" and opts.on_complete or nil
+    local previous_summary = type(opts._previous_shelf_summary) == "table" and opts._previous_shelf_summary or nil
+    local function summaryResult(result)
+        return self:_combineShelfSyncSummaries(previous_summary, result)
+    end
     local planning_state = type(opts._planning_state) == "table" and opts._planning_state or nil
     local planning_resume = planning_state ~= nil
     local fetched_books = opts._fetched_books
@@ -515,7 +631,7 @@ function Grimmlink:syncShelfNow(silent, opts)
             else
                 result.errors[1] = T(_("Failed to fetch shelf books: %1"), safeToString(books))
             end
-            if not silent then self:_showSyncCompletionSummary(result) end
+            if not silent then self:_showSyncCompletionSummary(summaryResult(result)) end
             self:_broadcastSyncResult(result)
             if on_complete then pcall(on_complete, result) end
         end, nil, false, false, "shelf_books")
@@ -574,7 +690,11 @@ function Grimmlink:syncShelfNow(silent, opts)
         self:logErr("GrimmLink shelf sync plan crashed:", err_text)
         if not silent then
             self:_closeSyncProgress()
-            self:showShelfSyncMessage(T(_("Shelf sync failed:\n%1"), err_text), 5)
+            if previous_summary then
+                self:_showSyncCompletionSummary(summaryResult({ errors = { T(_("Shelf sync failed:\n%1"), err_text) } }))
+            else
+                self:showShelfSyncMessage(T(_("Shelf sync failed:\n%1"), err_text), 5)
+            end
         end
         return nil
     end
@@ -591,7 +711,7 @@ function Grimmlink:syncShelfNow(silent, opts)
             self._active_sync_shelf_type = nil
             self._active_sync_download_dir = nil
             if not silent and not suppress_completion_summary then
-                self:_showSyncCompletionSummary(planning_result)
+                self:_showSyncCompletionSummary(summaryResult(planning_result))
             end
             self:_broadcastSyncResult(planning_result)
             if on_complete then
@@ -618,6 +738,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                 on_complete = on_complete,
                 _planning_state = plan_or_err.plan_state,
                 _followup_selection = followup_selection,
+                _previous_shelf_summary = previous_summary,
                 plan_batch_size = opts.plan_batch_size,
                 cleanup_batch_size = opts.cleanup_batch_size,
                 pending_removal_drain_max_rounds = opts.pending_removal_drain_max_rounds,
@@ -792,7 +913,7 @@ function Grimmlink:syncShelfNow(silent, opts)
         self._active_sync_shelf_type = nil
         self._active_sync_download_dir = nil
         if not silent and not suppress_completion_summary then
-            self:_showSyncCompletionSummary(result)
+            self:_showSyncCompletionSummary(summaryResult(result))
         end
         self:_broadcastSyncResult(result)
         if on_complete then
@@ -812,7 +933,7 @@ function Grimmlink:syncShelfNow(silent, opts)
             grimmlink_self._active_sync_shelf_type = nil
             grimmlink_self._active_sync_download_dir = nil
             if not silent and not suppress_completion_summary then
-                grimmlink_self:_showSyncCompletionSummary(result)
+                grimmlink_self:_showSyncCompletionSummary(summaryResult(result))
             end
             grimmlink_self:_broadcastSyncResult(result)
             if followup_selection and followup_selection.id and not grimmlink_self._shelf_sync_cancelled then
@@ -820,6 +941,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                     grimmlink_self:syncShelfNow(silent, {
                         selection_override = followup_selection,
                         suppress_completion_summary = false,
+                        _previous_shelf_summary = summaryResult(result),
                         on_complete = on_complete,
                     })
                 end)
@@ -877,7 +999,7 @@ function Grimmlink:syncShelfNow(silent, opts)
         grimmlink_self._active_sync_shelf_type = nil
         grimmlink_self._active_sync_download_dir = nil
         if not silent and not suppress_completion_summary then
-            grimmlink_self:_showSyncCompletionSummary(result)
+            grimmlink_self:_showSyncCompletionSummary(summaryResult(result))
         end
         grimmlink_self:_broadcastSyncResult(result)
         if followup_selection and followup_selection.id and not grimmlink_self._shelf_sync_cancelled then
@@ -885,6 +1007,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                 grimmlink_self:syncShelfNow(silent, {
                     selection_override = followup_selection,
                     suppress_completion_summary = false,
+                    _previous_shelf_summary = summaryResult(result),
                     on_complete = on_complete,
                 })
             end)
@@ -1048,7 +1171,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                 local failure_reason = ok_call and dl_err or download_ok
                 local err = "Download failed bookId=" .. tostring(item.book_id)
                     .. ": " .. safeToString(failure_reason or "unknown error")
-                result.errors[#result.errors + 1] = err
+                grimmlink_self:_recordShelfBookIssue(result, item, failure_reason, err)
                 logger.warn("GrimmLink:", err)
             end
             UIManager:scheduleIn(post_delay_seconds or 0.1, startNextDownload)
@@ -1097,7 +1220,7 @@ function Grimmlink:syncShelfNow(silent, opts)
             else
                 os.remove(stage)
                 result.failed = result.failed + 1
-                result.errors[#result.errors + 1] = safeToString(err)
+                grimmlink_self:_recordShelfBookIssue(result, item, err)
                 logger.warn("GrimmLink: background shelf download failed:", err)
             end
             UIManager:scheduleIn(0.1, startNextDownload)
@@ -1135,7 +1258,7 @@ function Grimmlink:syncShelfNow(silent, opts)
         grimmlink_self._active_sync_shelf_type = nil
         grimmlink_self._active_sync_download_dir = nil
         if not silent and not suppress_completion_summary then
-            grimmlink_self:_showSyncCompletionSummary(result)
+            grimmlink_self:_showSyncCompletionSummary(summaryResult(result))
         end
         grimmlink_self:_broadcastSyncResult(result)
         if on_complete then
@@ -1168,7 +1291,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                 math.floor((tonumber(required_bytes) or 0) / (1024 * 1024))
             )
             logger.warn("GrimmLink: " .. msg)
-            result.errors[#result.errors + 1] = msg
+            grimmlink_self:_recordShelfBookIssue(result, item, msg)
             if not silent then
                 grimmlink_self:showShelfSyncMessage(msg, 5)
             end
@@ -1245,10 +1368,12 @@ function Grimmlink:syncShelfNow(silent, opts)
                             err = "Download timeout for bookId=" .. tostring(item.book_id) .. ". Check network quality or server speed."
                         end
                         if exit_code then
-                            if exit_code == 127 then
+                            if exit_code == 0 then
+                                err = "Downloaded file was empty, invalid, or could not be saved."
+                            elseif exit_code == 127 then
                                 err = "Async download tool missing on device (curl/wget not found)."
                             elseif exit_code == 22 then
-                                err = "Download HTTP error (server URL may be wrong or access denied)."
+                                err = "Download HTTP error; the status code is unavailable."
                             elseif exit_code == 28 then
                                 err = "Download timed out while connecting to server."
                             elseif exit_code == 7 then
@@ -1266,7 +1391,7 @@ function Grimmlink:syncShelfNow(silent, opts)
                             return
                         end
                         result.failed = result.failed + 1
-                        result.errors[#result.errors + 1] = err
+                        grimmlink_self:_recordShelfBookIssue(result, item, err)
                         logger.warn("GrimmLink:", err)
                         active_handle = nil
                         UIManager:scheduleIn(0.1, startNextDownload)

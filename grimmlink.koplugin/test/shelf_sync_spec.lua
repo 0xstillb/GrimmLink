@@ -98,6 +98,21 @@ describe("GrimmLink shelf sync download directory", function()
     local original_os_rename = os.rename
     local original_reader_settings = _G.G_reader_settings
 
+    it("associates planning failures with the affected book title", function()
+        local sync = ShelfSync:new({
+            getShelfMappingsByShelf = function() return {} end,
+            getAllShelfSyncEntries = function() return {} end,
+        }, { getShelfBooks = function() return true, {} end })
+        sync.buildSafeFilename = function() return nil end
+        local plan = sync:prepareSyncPlan({
+            shelf_id = 1, shelf_type = "regular", download_dir = "/storage/emulated/0/koreader/books/Book",
+            preloaded_remote_books = { { bookId = 22, title = "Invalid name book" } },
+        })
+        assert.are.equal(1, plan.result.failed)
+        assert.are.equal("Invalid name book", plan.result.book_issues[1].title)
+        assert.is_truthy(plan.result.book_issues[1].reason:find("Invalid filename", 1, true))
+    end)
+
     it("passes file identity and capability to both download paths", function()
         local seen = {}
         local sync = ShelfSync:new({}, {

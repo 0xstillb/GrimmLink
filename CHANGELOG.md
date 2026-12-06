@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+# [v3.0.10]
+
+- Show a paginated list of Shelf Sync issues with affected book titles and actionable guidance, including HTTP 502 and errors with no available HTTP status.
+
 # [v3.0.9]
 
 - Make the GrimmLink Sync Shelf, Sync Pending, and Test Connection system actions dispatch correctly from SimpleUI Quick Actions and KOReader gestures.

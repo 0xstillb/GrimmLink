@@ -54,6 +54,12 @@ local logger = require("logger")
 local ShelfSync = {}
 ShelfSync.__index = ShelfSync
 
+local function recordBookIssue(result, book_id, title, reason)
+    result.errors[#result.errors + 1] = reason
+    result.book_issues = type(result.book_issues) == "table" and result.book_issues or {}
+    result.book_issues[#result.errors] = { book_id = book_id, title = title, reason = reason }
+end
+
 function ShelfSync:new(db, api)
     local o = { db = db, api = api }
     setmetatable(o, self)
@@ -1409,7 +1415,7 @@ function ShelfSync:prepareSyncPlan(opts)
             book_id = tonumber(book.bookId or book.id or book.book_id)
             if not book_id then
                 result.failed = result.failed + 1
-                result.errors[#result.errors + 1] = "Missing bookId in shelf entry"
+                recordBookIssue(result, nil, book.title, "Missing bookId in shelf entry")
                 entry_ok = false
             end
         end
@@ -1521,7 +1527,7 @@ function ShelfSync:prepareSyncPlan(opts)
             local filename = self:buildSafeFilename(book, use_original)
             if not filename or filename == "" then
                 result.failed = result.failed + 1
-                result.errors[#result.errors + 1] = "Invalid filename for bookId=" .. tostring(book_id)
+                recordBookIssue(result, book_id, book.title, "Invalid filename for bookId=" .. tostring(book_id))
                 entry_ok = false
             end
             if entry_ok then
@@ -1564,7 +1570,7 @@ function ShelfSync:prepareSyncPlan(opts)
             local filename = self:buildSafeFilename(book, use_original)
             if not filename or filename == "" then
                 result.failed = result.failed + 1
-                result.errors[#result.errors + 1] = "Invalid filename for bookId=" .. tostring(book_id)
+                recordBookIssue(result, book_id, book.title, "Invalid filename for bookId=" .. tostring(book_id))
             else
                 local dest_path = uniquePath(download_dir, filename)
                 plan.download_queue[#plan.download_queue + 1] = {
@@ -1939,7 +1945,7 @@ function ShelfSync:runCleanupPhaseBatch(cleanup, result, cleanup_state, max_item
                 else
                     result.failed = (tonumber(result.failed) or 0) + 1
                     local err = "Failed to delete local bookId=" .. tostring(entry.book_id) .. ": " .. tostring(delete_err)
-                    result.errors[#result.errors + 1] = err
+                    recordBookIssue(result, entry.book_id, entry.remote_title or entry.remote_filename, err)
                     logger.warn("GrimmLink ShelfSync:", err)
                 end
             else
@@ -1994,7 +2000,7 @@ function ShelfSync:syncShelf(opts)
             result.synced = result.synced + 1
         else
             result.failed = result.failed + 1
-            result.errors[#result.errors + 1] = err
+            recordBookIssue(result, item.book_id, item.title or (item.book and item.book.title), err)
         end
     end
 
