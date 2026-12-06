@@ -1177,6 +1177,9 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
             ["Accept"] = "application/octet-stream",
         },
         sink = progress_sink,
+        _grimmlink_output_path = tmp_path,
+        _grimmlink_prepare_direct = close_file,
+        _grimmlink_on_direct = function(bytes) bytes_written = bytes end,
     }, timeout)
 
     -- Fire one final progress update so the UI shows 100%.
@@ -1206,6 +1209,14 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
     local content_type = ""
     if type(response_headers) == "table" then
         content_type = tostring(response_headers["content-type"] or response_headers["Content-Type"] or ""):lower()
+        local declared = response_headers["content-length"] or response_headers["Content-Length"]
+        if declared ~= nil then
+            local length = tonumber(declared)
+            if not length or length < 0 or length ~= math.floor(length) or length ~= bytes_written then
+                os.remove(tmp_path)
+                return false, "Downloaded file size does not match Content-Length"
+            end
+        end
     end
     if content_type:find("text/html", 1, true) or content_type:find("application/json", 1, true) then
         os.remove(tmp_path)

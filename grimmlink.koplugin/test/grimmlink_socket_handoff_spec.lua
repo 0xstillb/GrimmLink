@@ -1,4 +1,76 @@
 describe("Android socket handoff", function()
+    it("streams a download directly to its staged file without a response cache copy", function()
+        local names = {"datastorage", "socket", "socket.http", "socket.url"}
+        local originals = {}
+        local target = "./test-direct-handoff.tmp"
+        local modules = {
+            { getDataDir = function() error("download should not create a cache file") end },
+            { gettime = function() return 1 end },
+            { request = function(req) assert.are.equal(1, req.sink("file data")); return 1, 200, {} end },
+            { parse = function() return {path = "/books/1/primary-content", scheme = "https", host = "example"} end },
+        }
+        for i, name in ipairs(names) do originals[i] = package.loaded[name]; package.loaded[name] = modules[i] end
+        local ok, handoff = pcall(dofile, "grimmlink_socket_handoff.lua")
+        for i, name in ipairs(names) do package.loaded[name] = originals[i] end
+        assert.is_true(ok)
+        local prepared, bytes = false, nil
+        local result, status = handoff.request({
+            url = "http://example/books/1/primary-content", method = "GET",
+            _grimmlink_output_path = target,
+            _grimmlink_prepare_direct = function() prepared = true end,
+            _grimmlink_on_direct = function(count) bytes = count end,
+            sink = function(chunk) assert.is_nil(chunk); return 1 end,
+        }, 10, function(work) return true, work() end, function() return false end, function() end, false)
+        local f = io.open(target, "rb")
+        local body = f and f:read("*a")
+        if f then f:close() end
+        os.remove(target)
+        assert.are.equal(1, result)
+        assert.are.equal(200, status)
+        assert.is_true(prepared)
+        assert.are.equal(9, bytes)
+        assert.are.equal("file data", body)
+    end)
+
+    it("removes a direct staged download when the worker fails or is cancelled", function()
+        local names = {"datastorage", "socket", "socket.http", "socket.url"}
+        local originals = {}
+        local target = "./test-interrupted-handoff.tmp"
+        local mode = "failed"
+        local cancelled = false
+        local modules = {
+            { getDataDir = function() error("unexpected cache file") end },
+            { gettime = function() return 1 end },
+            { request = function(req)
+                assert.are.equal(1, req.sink("partial"))
+                if mode == "failed" then return nil, "closed" end
+                return 1, 200, {}
+            end },
+            { parse = function() return {path = "/books/1/content", scheme = "https", host = "example"} end },
+        }
+        for i, name in ipairs(names) do originals[i] = package.loaded[name]; package.loaded[name] = modules[i] end
+        local ok, handoff = pcall(dofile, "grimmlink_socket_handoff.lua")
+        for i, name in ipairs(names) do package.loaded[name] = originals[i] end
+        assert.is_true(ok)
+        for _, current in ipairs({"failed", "cancelled"}) do
+            mode, cancelled = current, false
+            local result = handoff.request({
+                url = "http://example/books/1/content", method = "GET",
+                _grimmlink_output_path = target, _grimmlink_prepare_direct = function() end,
+                _grimmlink_on_direct = function() error("must not publish partial data") end,
+                sink = function() return 1 end,
+            }, 10, function(work)
+                local response = work()
+                if mode == "cancelled" then cancelled = true end
+                return true, response
+            end, function() return cancelled end, function() end, false)
+            assert.is_nil(result)
+            local file = io.open(target, "rb")
+            if file then file:close() end
+            os.remove(target)
+            assert.is_nil(file)
+        end
+    end)
     local function exerciseWorker(mode, auth_session, interactive)
         local names = {"datastorage", "socket", "socket.http", "socket.url"}
         local original, traces, buffer, connect_count, close_count = {}, {}, {}, 0, 0

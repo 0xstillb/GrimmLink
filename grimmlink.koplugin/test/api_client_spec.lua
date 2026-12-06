@@ -888,6 +888,62 @@ describe("GrimmLink API client", function()
         os.remove(path)
     end)
 
+    it("rejects a download shorter than the declared Content-Length", function()
+        local path = "./test-short-download.pdf"
+        os.remove(path)
+        next_http_response = { body = "%PDF-1.4\n%%EOF\n", code = 200,
+            headers = { ["content-type"] = "application/pdf", ["content-length"] = "100" } }
+        local ok = client:downloadBookToFile(12, path, {
+            book_file_id = 34, primary_content_supported = true, expected_format = "PDF",
+        })
+        local file = io.open(path, "rb")
+        if file then file:close() end
+        os.remove(path)
+        assert.is_false(ok)
+        assert.is_nil(file)
+    end)
+
+    it("removes a partial file after the transport fails", function()
+        local path = "./test-failed-download.pdf"
+        os.remove(path)
+        client.request_transport = function(req)
+            req.sink("%PDF-1.4\n")
+            return nil, "connection closed"
+        end
+        local ok = client:downloadBookToFile(12, path, {
+            book_file_id = 34, primary_content_supported = true, expected_format = "PDF",
+        })
+        assert.is_false(ok)
+        local file = io.open(path, "rb")
+        if file then file:close() end
+        os.remove(path)
+        assert.is_nil(file)
+        assert.is_nil(io.open(path .. ".tmp", "rb"))
+    end)
+
+    it("validates and publishes a direct worker download", function()
+        local path = "./test-worker-download.pdf"
+        local body = "%PDF-1.4\n%%EOF\n"
+        os.remove(path)
+        client.request_transport = function(req)
+            req._grimmlink_prepare_direct()
+            local file = assert(io.open(req._grimmlink_output_path, "wb"))
+            assert(file:write(body))
+            assert(file:close())
+            req._grimmlink_on_direct(#body)
+            return 1, 200, { ["content-length"] = tostring(#body), ["content-type"] = "application/pdf" }
+        end
+        local ok, err = client:downloadBookToFile(12, path, {
+            book_file_id = 34, primary_content_supported = true, expected_format = "PDF",
+        })
+        local file = io.open(path, "rb")
+        local saved = file and file:read("*a")
+        if file then file:close() end
+        os.remove(path)
+        assert.is_true(ok, tostring(err))
+        assert.are.equal(body, saved)
+    end)
+
     it("includes Adapter pagination cursors in metadata pull and batch requests", function()
         local cursor = "m1.eyJ2IjoxfQ"
         client.device_id = "reader-1"

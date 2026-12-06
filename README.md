@@ -143,6 +143,10 @@ language in Book Information. Android storage aliases are recognized, and Shelf
 Sync refreshes SimpleUI's Library when books or cached metadata change. Language
 requires an Adapter that includes it in the shelf response.
 
+On Android, shelf downloads stream to a temporary file in the destination folder.
+When the server provides a content length, the plugin checks it before publishing
+the file. Interrupted downloads are discarded and can be retried.
+
 Shelf sync loads every Adapter page in the background and stops before applying changes if a page is missing or its boundary changes. This keeps a slow or incomplete response from freezing KOReader or causing a partial shelf update. Shelf sync is designed to keep Grimmory as the source of truth while making selected books available locally on the device.
 
 ---
