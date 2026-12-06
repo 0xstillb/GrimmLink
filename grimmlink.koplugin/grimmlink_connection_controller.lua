@@ -73,7 +73,7 @@ function Grimmlink:getCurrentSSID()
     return nil
 end
 
-function Grimmlink:resolveServerUrl(force_refresh)
+function Grimmlink:resolveServerUrl(force_refresh, prefer_local)
     local _force_refresh = force_refresh
     if _force_refresh then
         -- Keep parameter for explicit caller intent; resolution is currently always refreshed.
@@ -108,7 +108,7 @@ function Grimmlink:resolveServerUrl(force_refresh)
         selected_url = local_url
         selected_source = local_url ~= "" and "local" or "unknown"
         reason = "remote_url_missing"
-    elseif remote_url ~= "" and (recent_local_failure or fallback_until > now_ts) then
+    elseif remote_url ~= "" and not prefer_local and (recent_local_failure or fallback_until > now_ts) then
         selected_url = remote_url
         selected_source = "fallback"
         reason = recent_local_failure and "local_recently_failed" or "local_fail_cooldown_active"
@@ -144,9 +144,9 @@ function Grimmlink:resolveServerUrl(force_refresh)
     return selected_url
 end
 
-function Grimmlink:refreshApiClient(force_refresh)
+function Grimmlink:refreshApiClient(force_refresh, prefer_local)
     if self:isApiReady() then
-        local primary = self:resolveServerUrl(force_refresh)
+        local primary = self:resolveServerUrl(force_refresh, prefer_local)
         self.api:init(primary, self.username, self.password, self.debug_logging)
         self.api.device_id = self.device_id
         local local_timeout = tonumber(self.local_request_timeout_seconds) or 2
@@ -721,7 +721,7 @@ function Grimmlink:testConnection(diagnostics_mode)
         return false
     end
 
-    if not self:refreshApiClient(true) then
+    if not self:refreshApiClient(true, true) then
         self:showConnectionReport(_("Connection failed:\nAPI client not available"), nil, 4,
             buildShareableConnectionReport(false, 0, self.active_url_source, nil, nil, "api_unavailable"))
         return false
@@ -751,6 +751,14 @@ function Grimmlink:testConnection(diagnostics_mode)
                 rememberLocalConnectionFailure(self)
                 if self:refreshApiClient(true) and self.active_url == remote_url then
                     return testActiveRoute(details)
+                end
+            end
+
+            if success and active_source == "local" then
+                self._local_fail_cooldown_until = 0
+                local failure = self.api and self.api._last_primary_failure
+                if type(failure) == "table" and safeToString(failure.url) == tested_url then
+                    self.api._last_primary_failure = nil
                 end
             end
 

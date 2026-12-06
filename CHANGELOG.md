@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retry the Local URL when Test Connection is pressed, even during Remote fallback cooldown, and return to Local after a successful test.
+
 # [v3.0.7]
 
 - Stream Android shelf downloads directly to the staging file and reject incomplete transfers when the server supplies a content length.

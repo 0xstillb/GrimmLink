@@ -3448,6 +3448,46 @@ describe("GrimmLink helper methods", function()
         assert.are.equal(1, plugin.api.fallback_timeout)
     end)
 
+    it("rechecks local explicitly even during remote fallback cooldown", function()
+        local plugin = newPlugin()
+        plugin.server_url = "http://192.168.1.116:8085"
+        plugin.remote_url = "http://100.71.134.66:8085"
+        plugin._local_fail_cooldown_until = os.time() + 60
+        plugin.api.init = function(api, server_url) api.server_url = server_url end
+        plugin.api._last_primary_failure = { url = plugin.server_url, at = os.time(), error = "timeout" }
+
+        assert.is_true(plugin:refreshApiClient(true, true))
+        assert.are.equal("local", plugin.active_url_source)
+        assert.are.equal(plugin.server_url, plugin.api.server_url)
+        assert.are.equal(plugin.remote_url, plugin.api.fallback_url)
+    end)
+
+    it("manual connection test retries local and clears cooldown after success", function()
+        local plugin = newPlugin({
+            server_url = "http://192.168.1.116:8085",
+            remote_url = "http://100.71.134.66:8085",
+        })
+        plugin._local_fail_cooldown_until = os.time() + 60
+        plugin.api.init = function(api, server_url) api.server_url = server_url end
+        plugin.api.getLastPrimaryFailure = function(api) return api._last_primary_failure end
+        plugin.api._last_primary_failure = { url = plugin.server_url, at = os.time(), error = "timeout" }
+        local tested = {}
+        plugin.api.checkConnection = function(api)
+            tested[#tested + 1] = api.server_url
+            return true, {}, 200
+        end
+        plugin.runAdapterRequest = function(_, work, finish)
+            local success, response, code, details = work(plugin.api)
+            return finish(success, response, code, details)
+        end
+        assert.is_true(plugin:testConnection(true))
+        assert.same({plugin.server_url}, tested)
+        assert.are.equal(0, plugin._local_fail_cooldown_until)
+        assert.is_nil(plugin.api._last_primary_failure)
+        assert.is_true(plugin:refreshApiClient(true))
+        assert.are.equal("local", plugin.active_url_source)
+    end)
+
     it("allows enough time for first-use auth while testing local and remote URLs", function()
         for _, source in ipairs({ "local", "remote", "fallback" }) do
             local plugin = newPlugin()
@@ -3484,6 +3524,7 @@ describe("GrimmLink helper methods", function()
         end
         plugin:refreshApiClient(true)
         plugin.api.session_token = "local-token"
+        plugin._local_fail_cooldown_until = os.time() + 60
         local tested, reports = {}, {}
         plugin.file_logger = {
             saveConnectionReport = function(_, report) reports[#reports + 1] = report end,
