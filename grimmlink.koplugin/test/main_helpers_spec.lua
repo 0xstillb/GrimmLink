@@ -5507,6 +5507,192 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.is_truthy(result.errors[1]:find("upstream timeout", 1, true))
     end)
 
+    it("keeps every failed book and shows actionable HTTP 502 details", function()
+        local plugin = newPlugin()
+        local result = { synced = 1, skipped = 0, failed = 2, deleted = 0, errors = {} }
+        plugin:_recordShelfBookIssue(result, { book_id = 11, title = "First book" }, "Download failed: HTTP 502")
+        plugin:_recordShelfBookIssue(result, { book_id = 12, title = "Second book" }, "network timeout")
+        plugin:_showSyncCompletionSummary(result)
+
+        local summary = UIManager:getLastShown()
+        assert.is_nil(summary.timeout)
+        assert.is_truthy(summary.title:find("Failed", 1, true))
+        summary.buttons[1][1].callback()
+        local issues = UIManager:getLastShown()
+        assert.is_truthy(issues.buttons[1][1].text:find("First book", 1, true))
+        assert.is_truthy(issues.buttons[2][1].text:find("Second book", 1, true))
+        issues.buttons[1][1].callback()
+        local detail = UIManager:getLastShown().text
+        assert.is_truthy(detail:find("First book", 1, true))
+        assert.is_truthy(detail:find("502", 1, true))
+        assert.is_truthy(detail:find("Grimmory", 1, true))
+        assert.is_nil(detail:find("deleted", 1, true))
+    end)
+
+    it("paginates book problems and preserves other sync errors", function()
+        local plugin = newPlugin()
+        local result = { synced = 0, skipped = 0, failed = 7, deleted = 0, errors = {} }
+        for i = 1, 7 do
+            plugin:_recordShelfBookIssue(result, { book_id = i, title = "Book " .. i }, "connection timeout")
+        end
+        result.errors[#result.errors + 1] = "Shelf cleanup failed"
+        plugin:_showSyncCompletionSummary(result)
+        UIManager:getLastShown().buttons[1][1].callback()
+        local first = UIManager:getLastShown()
+        assert.is_truthy(first.buttons[1][1].text:find("Book 1", 1, true))
+        first.buttons[#first.buttons][2].callback() -- next page
+        local next_page = UIManager:getLastShown()
+        assert.is_truthy(next_page.buttons[1][1].text:find("Book 6", 1, true))
+        next_page.buttons[3][1].callback() -- other sync error
+        assert.is_truthy(UIManager:getLastShown().text:find("Shelf cleanup failed", 1, true))
+    end)
+
+    it("reports only known failure causes and keeps successful summaries simple", function()
+        local plugin = newPlugin()
+        assert.is_truthy(plugin:_shelfIssueExplanation("HTTP 401"):find("Authentication", 1, true))
+        assert.is_truthy(plugin:_shelfIssueExplanation("HTTP 404"):find("not found", 1, true))
+        assert.is_truthy(plugin:_shelfIssueExplanation("HTTP 504"):find("504", 1, true))
+        assert.is_truthy(plugin:_shelfIssueExplanation("network timeout"):find("timed out", 1, true))
+        assert.is_truthy(plugin:_shelfIssueExplanation("Invalid filename for bookId=12"):find("filename", 1, true))
+        assert.is_truthy(plugin:_shelfIssueExplanation("Failed to delete local bookId=12"):find("removed", 1, true))
+        local generic = plugin:_shelfIssueExplanation("Download HTTP error; the status code is unavailable.")
+        assert.is_truthy(generic:find("status code was not available", 1, true))
+        assert.is_nil(generic:find("502", 1, true))
+        plugin:_showSyncCompletionSummary({ synced = 1, skipped = 0, failed = 0, deleted = 0, errors = {} })
+        assert.is_truthy(UIManager:getLastShown().text:find("Shelf Sync Complete", 1, true))
+        assert.are.equal(8, UIManager:getLastShown().timeout)
+    end)
+
+    for _, transport in ipairs({ "blocking", "native", "shell" }) do
+        local transport_name = transport
+        it("records book title and failure from " .. transport_name .. " shelf downloads", function()
+            local plugin = newPlugin({
+                shelf_sync_enabled = true, sync_regular_shelf_enabled = true,
+                selected_regular_shelf_id = 3, two_way_shelf_delete_sync = false,
+                checkDiskSpaceForShelfItem = function() return true end,
+                refreshApiClient = function() return true end,
+                requireReady = function() return true end,
+                canRunAdapterTask = function() return transport_name == "native" end,
+            })
+            local result
+            local item = { book_id = 11, title = "A failed book", dest_path = "./failed.epub", book = {} }
+            plugin.api.isAsyncDownloadAvailable = function() return transport_name == "shell" end
+            plugin.api.pollAsyncDownload = function() return "failed", 0, 0, 22 end
+            plugin.runAdapterRequest = function(_, _, callback) callback(false, "Download failed: HTTP 502") end
+            plugin.shelf_sync = {
+                prepareSyncPlan = function()
+                    return { result = { synced = 0, skipped = 0, failed = 0, deleted = 0, errors = {} },
+                        download_queue = { item }, cleanup = { shelf_id = 3, sync_start = os.time() } }
+                end,
+                executeDownload = function() return false, "Download failed: HTTP 502" end,
+                startAsyncDownload = function() return {} end,
+                resolveDownloadDir = function(_, dir) return dir end,
+            }
+            plugin:syncShelfNow(true, { _fetched_books = {}, on_complete = function(value) result = value end })
+            assert.are.equal(1, result.failed)
+            assert.are.equal("A failed book", result.book_issues[1].title)
+            if transport_name == "shell" then
+                assert.is_nil(result.book_issues[1].reason:find("502", 1, true))
+                assert.is_truthy(result.book_issues[1].reason:find("status code is unavailable", 1, true))
+            else
+                assert.is_truthy(result.book_issues[1].reason:find("502", 1, true))
+            end
+        end)
+    end
+
+    it("shows both failed downloads from a real shelf run in the issue dialog", function()
+        local plugin = newPlugin({
+            shelf_sync_enabled = true, sync_regular_shelf_enabled = true,
+            selected_regular_shelf_id = 3, two_way_shelf_delete_sync = false,
+            checkDiskSpaceForShelfItem = function() return true end,
+            refreshApiClient = function() return true end,
+            requireReady = function() return true end,
+            _showSyncProgress = function() end, _updateSyncProgressPct = function() end,
+            _closeSyncProgress = function() end, showShelfSyncMessage = function() end,
+            _broadcastSyncResult = function() end,
+        })
+        plugin.api.isAsyncDownloadAvailable = function() return false end
+        plugin.shelf_sync = {
+            prepareSyncPlan = function()
+                return { result = { synced = 0, skipped = 0, failed = 0, deleted = 0, errors = {} },
+                    download_queue = {
+                        { book_id = 1, title = "First broken book", book = {} },
+                        { book_id = 2, title = "Second broken book", book = {} },
+                    }, cleanup = { shelf_id = 3, sync_start = os.time() } }
+            end,
+            executeDownload = function(_, item)
+                return false, item.book_id == 1 and "Download failed: HTTP 502" or "network timeout"
+            end,
+            resolveDownloadDir = function(_, dir) return dir end,
+        }
+        plugin:syncShelfNow(false, { _fetched_books = {} })
+        local summary = UIManager:getLastShown()
+        assert.is_truthy(summary.title:find("Failed", 1, true))
+        summary.buttons[1][1].callback()
+        local issues = UIManager:getLastShown()
+        assert.are.equal("First broken book", issues.buttons[1][1].text)
+        assert.are.equal("Second broken book", issues.buttons[2][1].text)
+    end)
+
+    it("includes issues from both shelves in the final summary", function()
+        local plugin = newPlugin({
+            shelf_sync_enabled = true, sync_regular_shelf_enabled = true,
+            selected_regular_shelf_id = 3, sync_magic_shelf_enabled = true,
+            selected_magic_shelf_id = 4, two_way_shelf_delete_sync = false,
+            checkDiskSpaceForShelfItem = function() return true end,
+            refreshApiClient = function() return true end, requireReady = function() return true end,
+            _showSyncProgress = function() end, _updateSyncProgressPct = function() end,
+            _closeSyncProgress = function() end, showShelfSyncMessage = function() end,
+            _broadcastSyncResult = function() end,
+        })
+        plugin.api.isAsyncDownloadAvailable = function() return false end
+        plugin.shelf_sync = {
+            prepareSyncPlan = function(_, opts)
+                local title = opts.shelf_type == "magic" and "Magic book" or "Regular book"
+                return { result = { synced = 0, skipped = 0, failed = 0, deleted = 0, errors = {} },
+                    download_queue = { { book_id = opts.shelf_id, title = title, book = {} } },
+                    cleanup = { shelf_id = opts.shelf_id, sync_start = os.time() } }
+            end,
+            executeDownload = function() return false, "Download failed: HTTP 502" end,
+            resolveDownloadDir = function(_, dir) return dir end,
+        }
+        plugin:syncShelfNow(false, { _fetched_books = {} })
+        UIManager:getLastShown().buttons[1][1].callback()
+        local issues = UIManager:getLastShown()
+        assert.are.equal("Regular book", issues.buttons[1][1].text)
+        assert.are.equal("Magic book", issues.buttons[2][1].text)
+    end)
+
+    it("keeps earlier shelf issues if the follow-up shelf cannot be planned", function()
+        local plugin = newPlugin({
+            shelf_sync_enabled = true, sync_regular_shelf_enabled = true,
+            selected_regular_shelf_id = 3, sync_magic_shelf_enabled = true,
+            selected_magic_shelf_id = 4, two_way_shelf_delete_sync = false,
+            checkDiskSpaceForShelfItem = function() return true end,
+            refreshApiClient = function() return true end, requireReady = function() return true end,
+            _showSyncProgress = function() end, _updateSyncProgressPct = function() end,
+            _closeSyncProgress = function() end, showShelfSyncMessage = function() end,
+            _broadcastSyncResult = function() end, logErr = function() end,
+        })
+        plugin.api.isAsyncDownloadAvailable = function() return false end
+        plugin.shelf_sync = {
+            prepareSyncPlan = function(_, opts)
+                if opts.shelf_type == "magic" then error("planning broke") end
+                return { result = { synced = 0, skipped = 0, failed = 0, deleted = 0, errors = {} },
+                    download_queue = { { book_id = 3, title = "Regular book", book = {} } },
+                    cleanup = { shelf_id = 3, sync_start = os.time() } }
+            end,
+            executeDownload = function() return false, "Download failed: HTTP 502" end,
+            resolveDownloadDir = function(_, dir) return dir end,
+        }
+        plugin:syncShelfNow(false, { _fetched_books = {} })
+        UIManager:getLastShown().buttons[1][1].callback()
+        local issues = UIManager:getLastShown()
+        assert.are.equal("Regular book", issues.buttons[1][1].text)
+        issues.buttons[2][1].callback()
+        assert.is_truthy(UIManager:getLastShown().text:find("planning broke", 1, true))
+    end)
+
     it("downloads without shell tools and records the book only after publishing it", function()
         local path = "./test-native-shelf-download.epub"
         local stage = path .. ".grimmlink-download"

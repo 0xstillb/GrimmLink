@@ -149,6 +149,11 @@ the file. Interrupted downloads are discarded and can be retried.
 
 Shelf sync loads every Adapter page in the background and stops before applying changes if a page is missing or its boundary changes. This keeps a slow or incomplete response from freezing KOReader or causing a partial shelf update. Shelf sync is designed to keep Grimmory as the source of truth while making selected books available locally on the device.
 
+If a manual Shelf Sync encounters errors, its completion dialog stays open and
+offers **View issues**. The list shows each affected book and a short next step;
+other sync errors are listed separately. When the downloader does not provide
+an HTTP status, the dialog says so instead of guessing the cause.
+
 ### Quick Actions and gestures
 
 GrimmLink registers **GrimmLink Sync Shelf**, **GrimmLink Sync Pending**, and
