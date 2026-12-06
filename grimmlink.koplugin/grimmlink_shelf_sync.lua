@@ -1622,6 +1622,8 @@ function ShelfSync:downloadItemToFile(item, download_opts, api, staging_path)
         dl_opts.expected_size_kb = book.fileSizeKb
     end
     dl_opts.book_hash = book and (book.bookHash or book.hash) or nil
+    dl_opts.book_file_id = book and book.bookFileId or nil
+    dl_opts.primary_content_supported = book and book.primaryContentSupported == true or false
     local resolved_format = resolveBookFormat(book) or item.dest_path:match("%.([^./]+)$")
     if resolved_format then
         dl_opts.expected_format = resolved_format
@@ -1648,6 +1650,8 @@ function ShelfSync:startAsyncDownload(item)
         opts.expected_size_kb = book.fileSizeKb
     end
     opts.book_hash = book and (book.bookHash or book.hash) or nil
+    opts.book_file_id = book and book.bookFileId or nil
+    opts.primary_content_supported = book and book.primaryContentSupported == true or false
     local resolved_format = resolveBookFormat(book)
     if resolved_format then
         opts.expected_format = resolved_format

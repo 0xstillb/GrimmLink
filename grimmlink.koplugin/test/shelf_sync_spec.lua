@@ -98,6 +98,23 @@ describe("GrimmLink shelf sync download directory", function()
     local original_os_rename = os.rename
     local original_reader_settings = _G.G_reader_settings
 
+    it("passes file identity and capability to both download paths", function()
+        local seen = {}
+        local sync = ShelfSync:new({}, {
+            downloadBookToFile = function(_, _, _, opts) seen.native = opts; return true end,
+            startAsyncDownload = function(_, _, _, opts) seen.async = opts; return {} end,
+        })
+        local item = { book_id = 12, dest_path = "/book.pdf", book = {
+            bookFileId = 34, primaryContentSupported = true, language = "th", fileFormat = "PDF",
+        } }
+        assert.is_true(sync:downloadItemToFile(item))
+        assert.is_table(sync:startAsyncDownload(item))
+        assert.are.equal(34, seen.native.book_file_id)
+        assert.is_true(seen.native.primary_content_supported)
+        assert.are.equal(34, seen.async.book_file_id)
+        assert.is_true(seen.async.primary_content_supported)
+    end)
+
     before_each(function()
         created_dirs = {}
         mock_attrs = {}

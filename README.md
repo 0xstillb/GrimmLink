@@ -474,7 +474,7 @@ Core endpoint groups include:
 /api/grimmlink/v2/books/{bookId}/status
 ```
 
-The plugin sends the KOSync username and MD5 key only to `POST /auth/session`. It uses the returned bearer token for subsequent V2 requests. An expired session is renewed after a 401 response. Shelf downloads first resolve a verified primary-file hash when the shelf item does not include one.
+The plugin sends the KOSync username and MD5 key only to `POST /auth/session`. It uses the returned bearer token for subsequent V2 requests. An expired session is renewed when needed. When the Adapter advertises support, a shelf download uses one request with the primary file ID; the Adapter verifies the file before streaming. With older Adapters, the plugin continues to resolve a verified hash first.
 
 ```text
 x-auth-user: <KOSync username>
