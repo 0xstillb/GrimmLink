@@ -103,7 +103,12 @@ function M.request(req, timeout, run_worker, cancelled, trace, interactive)
     -- Session tokens and small control responses travel through the worker pipe.
     -- Keep the file path for bulk transfers to avoid holding book data in memory.
     local path
-    if not interactive and label ~= "session_create" then
+    local direct = not interactive and type(req._grimmlink_output_path) == "string"
+        and type(req._grimmlink_prepare_direct) == "function" and type(req._grimmlink_on_direct) == "function"
+    if direct then
+        req._grimmlink_prepare_direct()
+        path = req._grimmlink_output_path
+    elseif not interactive and label ~= "session_create" then
         next_request = next_request + 1
         path = string.format("%s/cache/grimmlink-http-%d-%d-%d.tmp",
             DataStorage:getDataDir(), os.time(), math.floor(socket.gettime() * 1000) % 1000000, next_request)
@@ -132,6 +137,7 @@ function M.request(req, timeout, run_worker, cancelled, trace, interactive)
             if file then
                 local ok, write_err = file:write(chunk)
                 if not ok then return nil, write_err end
+                bytes = bytes + #chunk
                 return 1
             end
             bytes = bytes + #chunk
@@ -142,12 +148,12 @@ function M.request(req, timeout, run_worker, cancelled, trace, interactive)
             chunks[#chunks + 1] = chunk
             return 1
         end
-        local call_ok, _, status, headers = pcall(protocol.request, worker_req)
+        local call_ok, request_ok, status, headers = pcall(protocol.request, worker_req)
         local closed = not file or file:close()
         if too_large then return { error = "control response too large" } end
-        if not call_ok or not closed then return { error = "HTTP worker failed" } end
+        if not call_ok or not request_ok or not closed then return { error = "HTTP worker failed" } end
         if type(status) ~= "number" then return { error = classify(status) } end
-        return { status = status, headers = headers, body = not file and table.concat(chunks) or nil }
+        return { status = status, headers = headers, bytes = bytes, body = not file and table.concat(chunks) or nil }
     end)
     if tcp then tcp:close() end
     local stage = tcp and "worker_http_inherited" or "worker_http"
@@ -161,6 +167,11 @@ function M.request(req, timeout, run_worker, cancelled, trace, interactive)
         if path then os.remove(path) end
         return nil, was_cancelled and "cancelled" or (failure .. " (" .. stage .. ")"), nil,
             not was_cancelled and failure == "HTTP worker launch failed"
+    end
+    if direct then
+        req._grimmlink_on_direct(result.bytes or 0)
+        if req.sink then req.sink(nil) end
+        return 1, result.status, result.headers
     end
     if not path then
         local body = result.body

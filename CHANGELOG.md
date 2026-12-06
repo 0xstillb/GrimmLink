@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+# [v3.0.7]
+
+- Stream Android shelf downloads directly to the staging file and reject incomplete transfers when the server supplies a content length.
+
 # [v3.0.6]
 
 - Use one verified download request per shelf book with supporting Adapters; retain hash-based downloads with older Adapters.
