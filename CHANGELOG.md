@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+# [v3.0.9]
+
+- Make the GrimmLink Sync Shelf, Sync Pending, and Test Connection system actions dispatch correctly from SimpleUI Quick Actions and KOReader gestures.
+
 # [v3.0.8]
 
 - Retry the Local URL when Test Connection is pressed, even during Remote fallback cooldown, and return to Local after a successful test.
