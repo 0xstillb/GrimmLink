@@ -850,6 +850,44 @@ describe("GrimmLink API client", function()
         assert.is_true(captured_request.url:find("/api/grimmlink/v2/books/12/hash", 1, true) ~= nil)
     end)
 
+    it("uses the new download path only when the shelf advertises support", function()
+        local book = client:normalizeShelfBookObject({ bookId = 12, bookFileId = 34,
+            primaryContentSupported = true, language = "th" })
+        assert.is_true(book.primaryContentSupported)
+        assert.are.equal("th", book.language)
+        client.resolveDownloadHash = function() error("must not look up hash") end
+        local path = client:resolveDownloadPath(12, {
+            book_file_id = book.bookFileId, primary_content_supported = book.primaryContentSupported,
+        })
+        assert.are.equal("/api/grimmlink/v2/books/12/primary-content?fileId=34", path)
+    end)
+
+    it("uses hash lookup with old Adapters and missing file IDs", function()
+        local calls = 0
+        client.resolveDownloadHash = function() calls = calls + 1; return "old-hash" end
+        local old_book = client:normalizeShelfBookObject({ bookId = 12, bookFileId = 34 })
+        assert.is_false(old_book.primaryContentSupported)
+        local path = client:resolveDownloadPath(12, {
+            book_file_id = old_book.bookFileId, primary_content_supported = old_book.primaryContentSupported,
+        })
+        assert.are.equal("/api/grimmlink/v2/books/12/content?hash=old-hash", path)
+        path = client:resolveDownloadPath(12, { primary_content_supported = true })
+        assert.are.equal("/api/grimmlink/v2/books/12/content?hash=old-hash", path)
+        assert.are.equal(2, calls)
+    end)
+
+    it("downloads a PDF through the advertised primary-file route", function()
+        local path = "./test-primary-download.pdf"
+        next_http_response = { body = "%PDF-1.4\n%%EOF\n", code = 200,
+            headers = { ["content-type"] = "application/pdf" } }
+        local ok, err = client:downloadBookToFile(12, path, {
+            book_file_id = 34, primary_content_supported = true, expected_format = "PDF",
+        })
+        assert.is_true(ok, tostring(err))
+        assert.is_truthy(captured_request.url:find("/books/12/primary-content?fileId=34", 1, true))
+        os.remove(path)
+    end)
+
     it("includes Adapter pagination cursors in metadata pull and batch requests", function()
         local cursor = "m1.eyJ2IjoxfQ"
         client.device_id = "reader-1"

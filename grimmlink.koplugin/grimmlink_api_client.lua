@@ -951,6 +951,7 @@ function APIClient:normalizeShelfBookObject(book)
     local normalized = {
         bookId = tonumber(book.bookId or book.id or book.book_id),
         bookFileId = tonumber(book.bookFileId or book.book_file_id),
+        primaryContentSupported = book.primaryContentSupported == true,
         title = firstNonemptyString(book.title),
         author = firstNonemptyString(book.author),
         fileName = resolved_file_name,
@@ -1059,6 +1060,19 @@ function APIClient:resolveDownloadHash(book_id, hinted_hash, timeout_sec)
     return response.bookHash
 end
 
+function APIClient:resolveDownloadPath(book_id, opts)
+    opts = opts or {}
+    local file_id = tonumber(opts.book_file_id)
+    if opts.primary_content_supported == true and file_id and file_id > 0 and file_id == math.floor(file_id) then
+        return self:_apiPath("/books/" .. normalizeNumericId(book_id)
+            .. "/primary-content?fileId=" .. normalizeNumericId(file_id))
+    end
+    local book_hash, hash_error = self:resolveDownloadHash(book_id, opts.book_hash, opts.request_timeout)
+    if not book_hash then return nil, hash_error end
+    return self:_apiPath("/books/" .. normalizeNumericId(book_id)
+        .. "/content?hash=" .. self:_urlEncode(book_hash))
+end
+
 --- Download a book file with progress reporting.
 -- opts (optional table):
 --   timeout         number   total HTTP timeout in seconds (default: auto-scaled)
@@ -1081,8 +1095,8 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
         local authenticated, message = self:testAuth(opts.request_timeout)
         if not authenticated then return false, message end
     end
-    local book_hash, hash_error = self:resolveDownloadHash(book_id, opts.book_hash, opts.request_timeout)
-    if not book_hash then return false, hash_error end
+    local download_path, path_error = self:resolveDownloadPath(book_id, opts)
+    if not download_path then return false, path_error end
 
     local tmp_path = dest_path .. ".tmp"
     local expected_format = inferExpectedFormat(opts.expected_format, dest_path)
@@ -1091,8 +1105,7 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
         return false, "Cannot open temp file: " .. tostring(err)
     end
 
-    local url = self.server_url .. self:_apiPath("/books/" .. tostring(book_id)
-        .. "/content?hash=" .. self:_urlEncode(book_hash))
+    local url = self.server_url .. download_path
     self:log("info", "GrimmLink API: GET (binary)", url)
 
     -- Auto-scale timeout based on expected file size.
@@ -1627,12 +1640,12 @@ function APIClient:startAsyncDownload(book_id, dest_path, opts)
     if not self.server_url or self.server_url == "" then
         return nil, "Server URL not configured"
     end
-    local book_hash, hash_error = self:resolveDownloadHash(book_id, opts.book_hash)
-    if not book_hash then return nil, hash_error end
     if not self:hasActiveSession() then
         local authenticated, message = self:testAuth()
         if not authenticated then return nil, message end
     end
+    local download_path, path_error = self:resolveDownloadPath(book_id, opts)
+    if not download_path then return nil, path_error end
 
     local tmp_path    = dest_path .. ".tmp"
     local pid_path    = dest_path .. ".pid"
@@ -1646,8 +1659,7 @@ function APIClient:startAsyncDownload(book_id, dest_path, opts)
     os.remove(code_path)
     os.remove(script_path)
 
-    local url = self.server_url .. self:_apiPath("/books/" .. tostring(book_id)
-        .. "/content?hash=" .. self:_urlEncode(book_hash))
+    local url = self.server_url .. download_path
     self:log("info", "GrimmLink API: async GET (curl)", url)
 
     -- Auto-scale timeout: 180s base + 1s per MB, cap at 45 minutes.
