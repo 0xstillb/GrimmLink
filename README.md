@@ -320,7 +320,9 @@ Open the GrimmLink settings menu and configure the connection to your GrimmLink 
 authenticated request. If it has no usable session or the Adapter rejects the
 token as expired, it requests a new session. If the Local URL has a transport
 failure and a different Remote URL is configured, the same test tries that
-Remote URL. Each route uses its own sign-in. The connection report identifies
+Remote URL. Each manual test retries Local even if a previous failure caused a
+temporary switch to Remote. A successful Local test restores Local for sync.
+Each route uses its own sign-in. The connection report identifies
 the fallback. The saved log omits both URLs. Diagnostics identifies the
 step that ran and checks `/healthcheck` separately when the authenticated request
 fails without an HTTP response. The worker transport can also check direct TCP
