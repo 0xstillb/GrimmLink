@@ -25,8 +25,17 @@ local function cloneTable(input)
 end
 
 function Grimmlink:syncPendingNow(silent, opts)
+    if self._pending_job and (not opts or opts.job ~= self._pending_job) then
+        if not silent then self:showMessage(_("Sync already in progress"), 2) end
+        return
+    end
+    if not silent and not (opts and opts.job) and self:canRunAdapterTask() and self.pending_sync then
+        return self:startPendingSync(opts)
+    end
     if self.pending_sync and type(self.pending_sync.syncPendingNow) == "function" then
-        return self.pending_sync:syncPendingNow(self, silent, opts)
+        local summary = self.pending_sync:syncPendingNow(self, silent, opts)
+        if summary and self.rememberQueueResult then self:rememberQueueResult(summary) end
+        return summary
     end
 
     opts = opts or {}
@@ -48,9 +57,10 @@ function Grimmlink:syncPendingNow(silent, opts)
         return
     end
 
-    local progress_synced, progress_failed = self:syncPendingProgress(true, opts.progress_limit)
-    local sessions_synced, sessions_failed = self:syncPendingSessions(true, opts.session_limit)
-    local metadata_synced, metadata_failed = self:syncPendingMetadata(true, opts.metadata_limit)
+    local api = opts.job and opts.job.api
+    local progress_synced, progress_failed = self:syncPendingProgress(true, opts.progress_limit, not silent, api)
+    local sessions_synced, sessions_failed = self:syncPendingSessions(true, opts.session_limit, nil, api)
+    local metadata_synced, metadata_failed = self:syncPendingMetadata(true, opts.metadata_limit, nil, api)
 
     if not silent then
         self:showMessage(T(
@@ -63,6 +73,117 @@ function Grimmlink:syncPendingNow(silent, opts)
             metadata_failed
         ), 4)
     end
+end
+
+-- Keep the database, receipt handling and queue decisions on the UI thread.
+-- Yield only the HTTP request, then resume with the normal APIClient return values.
+function Grimmlink:startPendingSync(options)
+    local opts = cloneTable(options)
+    local all = opts.include_shelves
+    if self._pending_job or self:_isShelfSyncRunning() then
+        self:showMessage(_("Sync already in progress"), 2)
+        return
+    end
+    if not self:requireReady({require_api=true}) then return end
+    if not self:isOnline() then return self:maybePromptEnableWifiForManualSync() end
+    local api, db, session = self.api, self.db, self.current_session
+    local server, remote, user, password, grant = self.server_url, self.remote_url, self.username, self.password, self.reader_grant
+    local job = { api = setmetatable({}, {__index=api}) }
+    self._pending_job, opts.job = job, job
+    local title = all and _("Sync All · 1/2") or _("Sync Pending")
+    local labels = {
+        syncPendingProgress = _("Reading positions"),
+        syncPendingSessions = _("Reading sessions"),
+        syncPendingMetadata = _("Notes, bookmarks and ratings"),
+    }
+    local function close()
+        if job.widget then
+            UIManager:close(job.widget)
+            job.widget = nil
+        end
+    end
+    local function finish(message)
+        if self._pending_job ~= job then return end
+        self._pending_job = nil
+        close()
+        if message then self:showMessage(message, 4) end
+    end
+    job.dispose = function() finish() end
+    local function current()
+        if self._pending_job ~= job then return false end
+        if self.current_session ~= session then finish() return false end
+        if self.api ~= api or self.db ~= db or self.server_url ~= server or self.remote_url ~= remote
+            or self.username ~= user or self.password ~= password or self.reader_grant ~= grant then
+            finish(_("Sync stopped. Connection settings changed."))
+            return false
+        end
+        return true
+    end
+    local function paint(label)
+        if label == job.label then return end
+        job.label = label
+        close()
+        job.widget = deps.ButtonDialog:new{
+            title = title .. "\n" .. label,
+            buttons = {{{text = _("Stop sync"), callback = function()
+                job.stop = true
+                close()
+                self:showMessage(_("Stopping after the current request…"), 2)
+            end}}},
+        }
+        UIManager:show(job.widget)
+        if UIManager.forceRePaint then UIManager:forceRePaint() end
+    end
+    function job.api:request(method, path, body, headers, timeout)
+        return coroutine.yield(function(worker)
+            local ok, code, data = worker:request(method, path, body, headers, timeout)
+            return ok, data, code
+        end)
+    end
+    local thread = coroutine.create(function() return self:syncPendingNow(false, opts) end)
+    local function step(...)
+        if not current() then return end
+        local ok, result = coroutine.resume(thread, ...)
+        if not ok then return finish(_("Sync interrupted. Check the pending queue.")) end
+        if job.stop then return finish() end
+        if coroutine.status(thread) == "dead" then
+            if not result or not all then return finish() end
+            if #(result.step_errors or {}) > 0 then return finish(_("Queue error. Shelf sync skipped.")) end
+            if not self:isOnline() then return finish(_("Offline. Shelf sync skipped.")) end
+            local failed = (result.progress_failed or 0) + (result.sessions_failed or 0) + (result.metadata_failed or 0)
+            local summary = T(_("Queue: %1 synced · %2 waiting · %3 failed"),
+                (result.progress_synced or 0) + (result.sessions_synced or 0) + (result.metadata_synced or 0),
+                result.adapter_queued or 0, failed)
+            if (result.progress_paused or 0) > 0 then
+                summary = summary .. T(_("\nAwaiting review: %1"), result.progress_paused)
+            end
+            UIManager:scheduleIn(job.label == _("Checking pending items…") and 0.3 or 0.01, function()
+                if not current() then return end
+                finish()
+                if not job.stop then self:syncShelfNow(false, {queue_summary=summary}) end
+            end)
+            return
+        end
+        if type(result) ~= "function" or not self:canRunAdapterTask() then
+            return finish(_("Background sync unavailable. Pending items kept."))
+        end
+        paint(labels[job.stage] or _("Connecting…"))
+        self:runAfterUiSettles(function()
+            if not current() then return end
+            if job.stop then return finish() end
+            local launched = pcall(self.runAdapterRequest, self, result, function(success, data, code)
+                if not current() then return end
+                if success == nil then return finish(_("Sync interrupted. Pending items kept.")) end
+                step(success, code, data)
+            end, nil, false, false, "pending_sync")
+            if not launched then finish(_("Could not start background sync.")) end
+        end)
+    end
+    paint(_("Checking pending items…"))
+    self:runAfterUiSettles(function()
+        if job.stop then return finish() end
+        step()
+    end)
 end
 
 function Grimmlink:getQueueSummaryCounters()

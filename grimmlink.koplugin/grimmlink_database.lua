@@ -210,6 +210,7 @@ Database.schema_sql = {
         CREATE TABLE IF NOT EXISTS pending_progress (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             file_hash TEXT NOT NULL,
+            paused INTEGER NOT NULL DEFAULT 0,
             kind TEXT NOT NULL DEFAULT 'native',
             payload_json TEXT NOT NULL,
             retry_count INTEGER DEFAULT 0,
@@ -487,6 +488,10 @@ function Database:repairSchema()
         return false
     end
     if not self:_exec("DELETE FROM pending_progress WHERE kind <> 'native'") then
+        return false
+    end
+    if not self:_tableHasColumn("pending_progress", "paused")
+        and not self:_exec("ALTER TABLE pending_progress ADD COLUMN paused INTEGER NOT NULL DEFAULT 0") then
         return false
     end
     self:_resetSchemaCache()
@@ -1109,7 +1114,7 @@ function Database:clearStaleCache()
 end
 
 function Database:deleteAllPendingProgress()
-    return self:_exec("DELETE FROM pending_progress")
+    return self:_exec("DELETE FROM pending_progress WHERE paused = 0")
 end
 
 function Database:deletePendingProgressByHash(file_hash)
@@ -1123,11 +1128,12 @@ function Database:deletePendingProgressByHash(file_hash)
     return ok
 end
 
-function Database:upsertPendingProgress(file_hash, payload_json)
+function Database:upsertPendingProgress(file_hash, payload_json, pause)
     local sql = [[
-        INSERT INTO pending_progress (file_hash, kind, payload_json, retry_count, created_at, last_retry_at)
-        VALUES (?, 'native', ?, 0, ?, NULL)
+        INSERT INTO pending_progress (file_hash, kind, payload_json, retry_count, created_at, last_retry_at, paused)
+        VALUES (?, 'native', ?, 0, ?, NULL, ?)
         ON CONFLICT(file_hash, kind) DO UPDATE SET
+            paused = MAX(pending_progress.paused, excluded.paused),
             payload_json = excluded.payload_json,
             retry_count = 0,
             last_retry_at = NULL,
@@ -1137,7 +1143,7 @@ function Database:upsertPendingProgress(file_hash, payload_json)
     if not stmt then
         return false
     end
-    stmt:bind(file_hash, payload_json, nowEpoch())
+    stmt:bind(file_hash, payload_json, nowEpoch(), pause and 1 or 0)
     local ok = stmt:step() == SQ3.DONE
     stmt:close()
     return ok
@@ -1157,7 +1163,7 @@ end
 function Database:getPendingProgress(limit)
     local stmt = self.conn and self.conn:prepare(
         "SELECT id, file_hash, payload_json, retry_count, created_at, last_retry_at " ..
-        "FROM pending_progress WHERE kind = 'native' ORDER BY created_at ASC LIMIT ?"
+        "FROM pending_progress WHERE kind = 'native' AND paused = 0 ORDER BY created_at ASC LIMIT ?"
     )
     if not stmt then
         return {}
@@ -1166,11 +1172,19 @@ function Database:getPendingProgress(limit)
     return allRows(stmt, mapPendingProgressRow)
 end
 
-function Database:getPendingProgressCount()
-    local stmt = self.conn and self.conn:prepare("SELECT COUNT(*) FROM pending_progress")
+function Database:isProgressPaused(file_hash)
+    local stmt = self.conn and self.conn:prepare("SELECT paused FROM pending_progress WHERE file_hash = ? AND kind = 'native'")
+    if not stmt then return false end
+    stmt:bind(file_hash)
+    return firstRow(stmt, function(row) return tonumber(row[1]) == 1 end) or false
+end
+
+function Database:getPendingProgressCount(paused)
+    local stmt = self.conn and self.conn:prepare("SELECT COUNT(*) FROM pending_progress WHERE paused = ?")
     if not stmt then
         return 0
     end
+    stmt:bind(paused and 1 or 0)
     local value = firstRow(stmt, function(row)
         return tonumber(row[1]) or 0
     end)
@@ -1965,6 +1979,18 @@ function Database:getMagicOnlyShelfMappings()
         return {}
     end
     return allRows(stmt, mapShelfEntry)
+end
+
+function Database:restoreEdition(id,current,original)
+    local stmt=self.conn and self.conn:prepare([[
+        UPDATE shelf_sync_map SET local_path=?,updated_at=? WHERE book_id=? AND local_path=?
+    ]])
+    if not stmt then return false end
+    stmt:bind(original,nowEpoch(),id,current)
+    local ok=stmt:step()==SQ3.DONE
+    stmt:close()
+    if not ok then return false end
+    return firstRow(self.conn:prepare("SELECT changes()"),function(row) return tonumber(row[1])>0 end)
 end
 
 function Database:updateShelfMappingLocalPath(book_id, shelf_id, shelf_type, local_path)

@@ -1,5 +1,32 @@
 local M = {}
 
+-- SimpleUI lists files in its own icon picker independently of the dispatcher.
+local icon_name = "GrimmLink_Shelf_Sync.svg"
+function M.installShelfIcon(plugin_dir, storage, fs)
+    if not (plugin_dir and storage and storage.getSettingsDir and fs) then return end
+    local root = storage:getSettingsDir() .. "/simpleui"
+    local dir = root .. "/sui_icons"
+    local destination = dir .. "/" .. icon_name
+    if fs.attributes(destination) then return end
+    if fs.attributes(root, "mode") ~= "directory" then
+        if not fs.attributes(plugin_dir .. "/../simpleui.koplugin/main.lua") or not fs.mkdir(root) then return end
+    end
+    if not fs.attributes(dir) and not fs.mkdir(dir) then return end
+    local input = io.open(plugin_dir .. "/icons/" .. icon_name, "rb")
+    if not input then return end
+    local svg = input:read("*a")
+    input:close()
+    if not svg or #svg == 0 then return end
+    local tmp = destination .. ".tmp"
+    local output = io.open(tmp, "wb")
+    if not output then return end
+    local written = output:write(svg)
+    local closed = output:close()
+    if not written or not closed or fs.attributes(destination) or not os.rename(tmp, destination) then
+        os.remove(tmp)
+    end
+end
+
 function M.install(Grimmlink, deps)
     deps = deps or {}
     local APIClient = deps.APIClient
@@ -33,7 +60,17 @@ function Grimmlink:registerDispatcherActions()
         Dispatcher:registerAction("GrimmLinkSyncPending", { title = "GrimmLink Sync Pending", category = "none", event = "GrimmLinkSyncPending", general = true })
         Dispatcher:registerAction("GrimmLinkTestConnection", { title = "GrimmLink Test Connection", category = "none", event = "GrimmLinkTestConnection", general = true })
         Dispatcher:registerAction("GrimmLinkSyncShelf", { title = "GrimmLink Sync Shelf", category = "none", event = "GrimmLinkSyncShelf", general = true })
+        Dispatcher:registerAction("GrimmLinkSyncCenter", { title = "GrimmLink Sync Center", category = "none", event = "GrimmLinkSyncCenter", general = true })
+        Dispatcher:registerAction("GrimmLinkContinueReading", { title = "GrimmLink Continue Reading", category = "none", event = "GrimmLinkContinueReading", general = true })
     end)
+end
+
+function Grimmlink:onGrimmLinkContinueReading()
+    self:runAfterUiSettles(function() self:showContinueReading() end)
+end
+
+function Grimmlink:onGrimmLinkSyncCenter()
+    self:runAfterUiSettles(function() self:showSyncCenter() end)
 end
 
 function Grimmlink:onGrimmLinkSyncPending()
@@ -52,6 +89,7 @@ end
 
 function Grimmlink:init()
     self.plugin_dir = detectPluginDir()
+    pcall(M.installShelfIcon, self.plugin_dir, deps.DataStorage, deps.lfs)
 
     -- Register menu as early as possible so Tools->GrimmLink can appear
     -- even if later module initialization fails.
@@ -96,6 +134,8 @@ function Grimmlink:init()
     self.local_url_nickname = normalizeNickname(self:readSetting("local_url_nickname", DEFAULTS.local_url_nickname))
     self.remote_url_nickname = normalizeNickname(self:readSetting("remote_url_nickname", DEFAULTS.remote_url_nickname))
     self.home_ssid = normalizeSsid(self:readSetting("home_ssid", DEFAULTS.home_ssid))
+    self.reader_grant = self:readSetting("reader_grant",false)
+    self.connection_mode = self:readSetting("connection_mode","auto")
     self.username = self:readSetting("username", DEFAULTS.username)
     self.password = self:readSetting("password", legacy_auth_key or DEFAULTS.password)
     self.first_run_setup_completed = self:readSetting("first_run_setup_completed", DEFAULTS.first_run_setup_completed)
@@ -165,7 +205,7 @@ function Grimmlink:init()
     self.use_separate_magic_download_dir = self:readSetting("use_separate_magic_download_dir", DEFAULTS.use_separate_magic_download_dir)
     self.magic_download_dir = self:readSetting("magic_download_dir", DEFAULTS.magic_download_dir)
 
-    if self.shelf_id ~= nil and self.selected_regular_shelf_id == nil then
+    if self.shelf_id ~= nil and self.shelf_type ~= "magic" and self.selected_regular_shelf_id == nil then
         self.selected_regular_shelf_id = self.shelf_id
         self.selected_regular_shelf_name = self.shelf_name
         self.sync_regular_shelf_enabled = self.shelf_sync_enabled == true
@@ -394,22 +434,42 @@ function Grimmlink:onCloseDocument()
 end
 
 function Grimmlink:onSuspend()
+    if self._pending_job then self._pending_job.dispose() end
+    self._resume_generation=nil
     self:invokeSafely("suspend document", function()
         self:endSession({ reason = "suspend" })
     end, {}, { silent = true })
 end
 
+function Grimmlink:allowBackgroundShelf()
+    if not self:activePair() then return true end
+    local ok,low=pcall(function()
+        local power=require("device"):getPowerDevice()
+        return power:getCapacity()<=15 and not power:isCharging()
+    end)
+    return not (ok and low)
+end
+
 function Grimmlink:onResume()
     self:ensureMainMenuRegistered()
+    if self.api then self.api.route_result,self.api.route_retry=nil,nil end
     self._last_resume_at = nowUtc()
     self:scheduleOpenDocumentSession("resume")
 
+    local generation={}
+    self._resume_generation=generation
     local run_resume_network_tasks = function()
+        if self._resume_generation~=generation then return end
         -- Some Android launches restore directly into the last document without
         -- delivering the reader-ready callback to external widgets. Recreate the
         -- document session here so the normal delayed open-progress pull runs.
         if self.enabled and self.ui and self.ui.document and self.ui.document.file and not self.current_session then
             self:startSession()
+        end
+        if self:activePair() and not self:isOnline() and (generation.attempts or 0)<3 then
+            generation.attempts=(generation.attempts or 0)+1
+            UIManager:scheduleIn(2^generation.attempts,generation.retry)
+            return
         end
         self:refreshApiClient(true)
         if self:isOnline() and self.sync_on_network_connected == true then
@@ -425,6 +485,7 @@ function Grimmlink:onResume()
         end
     end
 
+    generation.retry=run_resume_network_tasks
     if UIManager and type(UIManager.scheduleIn) == "function" then
         UIManager:scheduleIn(tonumber(self.resume_refresh_delay_seconds) or 1.0, run_resume_network_tasks)
     else
@@ -432,9 +493,13 @@ function Grimmlink:onResume()
     end
 
     if self.auto_sync_shelf_on_resume then
-        local run_shelf_sync = function()
+        local function run_shelf_sync()
+            if self._resume_generation~=generation or not self.enabled then return end
             if self:isOnline() then
-                self:syncShelfNow(true)
+                if self:allowBackgroundShelf() then self:syncShelfNow(true) end
+            elseif self:activePair() and (generation.shelf_attempts or 0)<3 then
+                generation.shelf_attempts=(generation.shelf_attempts or 0)+1
+                UIManager:scheduleIn(2^generation.shelf_attempts,run_shelf_sync)
             end
         end
         if UIManager and type(UIManager.scheduleIn) == "function" then
@@ -448,6 +513,7 @@ function Grimmlink:onResume()
 end
 
 function Grimmlink:onNetworkConnected()
+    if self.api then self.api.route_result,self.api.route_retry=nil,nil end
     local grace_seconds = tonumber(self.resume_network_grace_seconds) or 12
     if self._last_resume_at and grace_seconds > 0 and (nowUtc() - self._last_resume_at) < grace_seconds then
         return
@@ -471,6 +537,8 @@ function Grimmlink:onExit()
 end
 
 function Grimmlink:onTeardown()
+    if self._pending_job then self._pending_job.dispose() end
+    self._resume_generation=nil
     self:clearTabItemsCache()
 end
 

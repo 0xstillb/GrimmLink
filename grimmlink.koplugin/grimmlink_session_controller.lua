@@ -243,7 +243,8 @@ function Grimmlink:endSession(options)
     return true
 end
 
-function Grimmlink:syncPendingSessions(silent, limit)
+function Grimmlink:syncPendingSessions(silent, limit, manual, request_api)
+    local api = request_api or self.api
     local synced = 0
     local failed = 0
 
@@ -284,7 +285,7 @@ function Grimmlink:syncPendingSessions(silent, limit)
                         session.bookId = cached.book_id
                         self.db:updatePendingSessionBookId(session.id, cached.book_id)
                     else
-                        local ok_lookup, book, lookup_code = self.api:getBookByHash(h)
+                        local ok_lookup, book, lookup_code = api:getBookByHash(h)
                         if ok_lookup and book and book.id then
                             hash_resolved[h] = tonumber(book.id)
                             session.bookId = hash_resolved[h]
@@ -355,9 +356,9 @@ function Grimmlink:syncPendingSessions(silent, limit)
         local success = false
         local handled_individually = false
         if #items == 1 then
-            success = self.api:submitSession(self:buildSingleSessionPayload(group, items[1]))
+            success = api:submitSession(self:buildSingleSessionPayload(group, items[1]))
         else
-            local batch_ok, batch_response, batch_code = self.api:submitSessionBatch(
+            local batch_ok, batch_response, batch_code = api:submitSessionBatch(
                 group.bookId,
                 group.bookHash,
                 group.bookType,
@@ -371,7 +372,7 @@ function Grimmlink:syncPendingSessions(silent, limit)
                 handled_individually = true
                 local group_success = true
                 for index, session in ipairs(group.sessions) do
-                    local single_ok = self.api:submitSession(self:buildSingleSessionPayload(group, items[index]))
+                    local single_ok = api:submitSession(self:buildSingleSessionPayload(group, items[index]))
                     if single_ok then
                         self.db:deletePendingSession(session.id)
                         synced = synced + 1

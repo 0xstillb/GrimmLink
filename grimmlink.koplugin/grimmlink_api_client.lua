@@ -1,3 +1,5 @@
+local Route = require("grimmlink_route")
+local ShelfDelta = require("grimmlink_shelf_delta")
 local http = require("socket.http")
 local https = require("ssl.https")
 local _ok_socket, socket = pcall(require, "socket")
@@ -70,6 +72,7 @@ function APIClient:init(server_url, username, password, debug_logging)
         self.server_url = self.server_url:sub(1, -2)
     end
     if old_url ~= self.server_url or old_user ~= self.username or old_password ~= self.password then
+        self.device_token=nil
         self.session_context_revision = (self.session_context_revision or 0) + 1
         self._last_auth_attempt = nil
         self.session_token = nil
@@ -215,6 +218,12 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
         local now = _ok_socket and socket.gettime and socket.gettime() or os.time()
         return math.max(0, math.floor((now - request_started) * 1000 + 0.5))
     end
+    if self.reader_route and not without_auth then
+        base_url=Route.choose(self)
+        if not base_url then
+            return {success=false,transport_error=true,response="No verified Adapter route",elapsed_ms=elapsedMilliseconds()}
+        end
+    end
     local url = tostring(base_url or "") .. tostring(path or "")
     self:log("info", "GrimmLink API:", method, summarizeUrlForLogs(url))
 
@@ -249,11 +258,13 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
         url = url,
         method = method,
         headers = headers,
+        redirect = false,
         source = source,
         sink = ltn12.sink.table(response_buffer),
     }, timeout_sec or self.timeout)
 
     if type(code) ~= "number" then
+        if not without_auth then self.route_result=nil end
         local error_message = tostring(code or ok or "connection failed")
         self:log("warn", "GrimmLink API request failed:", error_message)
         return {
@@ -302,8 +313,10 @@ local function parseUtcTimestamp(value)
     if type(value) ~= "string" then return tonumber(value) end
     local y, m, d, h, min, sec = value:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)")
     if not y then return nil end
-    local local_time = os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d),
+    local ok, local_time = pcall(os.time, { year = tonumber(y), month = tonumber(m), day = tonumber(d),
         hour = tonumber(h), min = tonumber(min), sec = tonumber(sec), isdst = false })
+    -- Some Windows Lua builds cannot represent local times near the Unix epoch.
+    if not ok or not local_time then return nil end
     local offset = os.difftime(os.time(), os.time(os.date("!*t")))
     return local_time + offset
 end
@@ -337,8 +350,16 @@ function APIClient:request(method, path, body, extra_headers, timeout_sec)
         end
     end
 
+    local cached_route=self.reader_route and self.route_result and self.route_result.at
+        and os.time()-self.route_result.at<60
     local primary = self:_performRequest(self.server_url, method, path, body, extra_headers, timeout_sec)
-    if path ~= session_path and adapterSessionRejected(primary) then
+    -- Only replay a read, or a comparison that is safe to repeat, after a stale route fails.
+    if cached_route and primary.transport_error and not self.route_retry
+        and (method=="GET" or path==self:_apiPath("/device/inventory")) then
+        self.route_result=nil
+        primary=self:_performRequest(self.server_url,method,path,body,extra_headers,timeout_sec)
+    end
+    if not self.device_token and path ~= session_path and adapterSessionRejected(primary) then
         self.session_token = nil
         self.session_expires_at = nil
         local authenticated, message, auth_code = self:testAuth(timeout_sec)
@@ -445,6 +466,20 @@ function APIClient:_probeDirectTcp(timeout_sec)
 end
 
 function APIClient:checkConnection(auth_timeout, probe_timeout, defer_transport_diagnostics)
+    if self.reader_route then
+        local url,status,code=Route.choose(self,true)
+        return url~=nil,status,code,{connection_stage="direct",transport_error=not url,
+            route=self.route_result and self.route_result.source,
+            request_elapsed_ms=self.route_result and self.route_result.ms}
+    end
+    if self.device_token then
+        -- One authenticated local read. No health, capabilities or shelf probes.
+        local r=self:_performRequest(self.server_url,"GET",self:_apiPath("/device/connect"),nil,nil,5)
+        local ok=r.success and type(r.response)=="table" and r.response.connected==true
+            and type(r.response.features)=="table"
+        return ok,r.response,r.code,{connection_stage="direct",transport_error=r.transport_error,
+            request_elapsed_ms=r.elapsed_ms}
+    end
     local function connectionFailure(message, code, details, request_elapsed_ms)
         details.request_elapsed_ms = request_elapsed_ms
         if not code and not (defer_transport_diagnostics and details.transport_error) then
@@ -558,9 +593,40 @@ function APIClient:normalizeProgressResponse(book_hash, response, code)
         percentageIsPercent = true,
         currentPage = page,
         totalPages = tonumber((position and position.totalPages) or payload.totalPages),
-        timestamp = tonumber(payload.timestamp) or parseUtcTimestamp(payload.updatedAt),
+        timestamp = tonumber(payload.timestamp)
+            or (payload.source == "book-api" and tonumber(payload.bookUpdatedAt))
+            or parseUtcTimestamp(payload.updatedAt),
+        revision = type(payload.revision) == "string" and payload.revision or nil,
+        bookUpdatedAt = tonumber(payload.bookUpdatedAt),
+        device = type(payload.device) == "string" and payload.device or nil,
+        deviceId = type(payload.deviceId) == "string" and payload.deviceId or nil,
         updatedAt = payload.updatedAt, source = payload.source or payload.device,
     }, code
+end
+
+function APIClient:getProgressHistory(book_hash)
+    local ok, code, body = self:request("GET", self:_apiPath("/progress/" .. self:_urlEncode(book_hash) .. "/history"))
+    if not ok then return false, body, code end
+    if type(body) ~= "table" or body.bookHash ~= book_hash or type(body.items) ~= "table" then
+        return false, "Invalid progress history", code
+    end
+    local items = {}
+    for i=1, math.min(#body.items, 25) do
+        local item = body.items[i]
+        local pos = type(item) == "table" and item.position
+        local format = type(pos) == "table" and tostring(pos.format):upper()
+        local fixed = format == "PDF" or format == "CBX" or format == "DJVU" or format == "CBZ" or format == "CBR"
+        local page = fixed and tonumber(pos.page)
+        local native = format == "EPUB" and type(pos.xpointer) == "string" and pos.xpointer:match("^/")
+        if native or (page and page >= 1 and page % 1 == 0) then
+            -- Historical CFIs alone cannot be applied as KOReader XPointer locations.
+            local valid, row = self:normalizeProgressResponse(book_hash, item, code)
+            if valid then
+                items[#items+1] = row
+            end
+        end
+    end
+    return true, items, code
 end
 
 function APIClient:getProgress(book_hash, timeout_sec)
@@ -596,6 +662,8 @@ function APIClient:updateProgress(progress_payload)
     end
     local payload = {
         operationId = operation_id,
+        expectedRevision = progress_payload.expectedRevision,
+        expectedUpdatedAt = progress_payload.expectedUpdatedAt,
         source = "koreader",
         device = { id = progress_payload.deviceId or "koreader", name = progress_payload.device or "KOReader" },
         updatedAt = os.date("!%Y-%m-%dT%H:%M:%SZ", tonumber(progress_payload.timestamp) or os.time()),
@@ -603,7 +671,17 @@ function APIClient:updateProgress(progress_payload)
         position = { format = format, xpointer = not fixed and tostring(location) or nil,
             page = page, totalPages = fixed and tonumber(progress_payload.totalPages) or nil },
     }
-    local success, code, response = self:request("PUT", self:_apiPath("/progress/" .. self:_urlEncode(book_hash)), payload)
+    local path=self.device_token and not progress_payload.reviewed and "/device/uploads/progress/" or "/progress/"
+    local success, code, response = require("grimmlink_delivery").send(self,"PUT",
+        self:_apiPath(path .. self:_urlEncode(book_hash)),payload,self.device_token and not progress_payload.reviewed)
+    if success and code==202 and type(response)=="table" and response.status=="queued" then
+        return false,response,code
+    end
+    if type(response) == "table" and (response.conflictDetected == true or response.status == "conflict") then
+        return false, response, code
+    end
+    if self.device_token and success and type(response)=="table" and type(response.readestProjection)=="table"
+        and response.readestProjection.status=="synced" then return true,response,code end
     if success and type(response) == "table" and type(response.nativeSync) == "table"
         and response.nativeSync.status == "synced" then
         return true, response, code
@@ -898,7 +976,11 @@ function APIClient:pullMetadata(book_id, book_hash, book_file_id, cursor, limit,
 end
 
 function APIClient:submitMetadataBatch(payload)
-    local success, code, response = self:request("POST", self:_apiPath("/syncs/metadata/batch"), payload)
+    local queued=self.device_token and payload and payload.syncMode~="pull"
+        and (payload.rating or payload.annotations or payload.bookmarks)
+    local path=queued and "/device/uploads/metadata" or "/syncs/metadata/batch"
+    local success, code, response = require("grimmlink_delivery").send(self,"POST",self:_apiPath(path),payload,queued)
+    if success and code==202 then return false,response,code end
     if success then
         if type(response) == "table" and type(response.push) == "table" and type(response.push.results) == "table" then
             response.results = response.push.results
@@ -952,6 +1034,7 @@ function APIClient:normalizeShelfBookObject(book)
         bookId = tonumber(book.bookId or book.id or book.book_id),
         bookFileId = tonumber(book.bookFileId or book.book_file_id),
         primaryContentSupported = book.primaryContentSupported == true,
+        fileRevision = firstNonemptyString(book.fileRevision),
         title = firstNonemptyString(book.title),
         author = firstNonemptyString(book.author),
         fileName = resolved_file_name,
@@ -972,9 +1055,15 @@ end
 function APIClient:getShelves(shelf_type)
     local path = self:_apiPath("/shelves")
     local normalized_type = normalizeShelfType(shelf_type)
-    if normalized_type == "magic" then return false, "Magic shelves are not supported by Adapter V2", 501 end
+    if normalized_type == "magic" then path = self:_apiPath("/magic-shelves") end
 
-    local success, code, response = self:request("GET", path, nil, nil, math.max(30, self.timeout))
+    local success,code,response
+    if self.device_token then
+        success,code,response=self:request("GET",self:_apiPath("/device/cache/"..normalized_type.."/0"),nil,nil,5)
+    end
+    if not self.device_token or code==404 or code==429 then
+        success,code,response=self:request("GET",path,nil,nil,math.max(30,self.timeout))
+    end
     if success and type(response) == "table" then
         local raw_list = response
         if type(response.content) == "table" then
@@ -987,35 +1076,117 @@ function APIClient:getShelves(shelf_type)
         if type(raw_list) == "table" then
             for _, shelf in ipairs(raw_list) do
                 local normalized_shelf = self:normalizeShelfObject(shelf)
-                if normalized_shelf then
+                if normalized_shelf and normalized_shelf.id and normalized_shelf.type == normalized_type then
                     normalized[#normalized + 1] = normalized_shelf
+                else
+                    return false, "Invalid shelf list", 502
                 end
             end
         end
-        return true, normalized, code
+        return true, normalized, code, tonumber(response.cachedAt)
     end
     return false, response or ("HTTP " .. tostring(code or "?")), code
 end
 
-function APIClient:getShelfBooks(shelf_id, shelf_type)
+local readingFormats = { EPUB=true, PDF=true, CBZ=true, CBR=true, CB7=true, DJVU=true, FB2=true, MOBI=true, AZW3=true }
+local function positiveInteger(n)
+    return type(n) == "number" and n > 0 and n < 9007199254740992 and n % 1 == 0
+end
+
+function APIClient:getContinueReading(live)
+    local ok,code,data
+    if self.device_token and not live then
+        ok,code,data=self:request("GET",self:_apiPath("/device/cache/continue/0"),nil,nil,5)
+    end
+    if not self.device_token or live or code==404 or code==429 then
+        ok,code,data=self:request("GET",self:_apiPath("/continue-reading?limit=20"),nil,nil,15)
+    end
+    if not ok then return false, nil, code end
+    if type(data) ~= "table" or type(data.items) ~= "table" or #data.items > 20
+        or type(data.truncated) ~= "boolean" then return false, nil, 502 end
+    local seen, items = {}, {}
+    for i, book in pairs(data.items) do
+        if not positiveInteger(i) or i > #data.items or type(book) ~= "table"
+            or not positiveInteger(book.bookId) or not positiveInteger(book.bookFileId)
+            or seen[book.bookId] or not readingFormats[book.fileFormat]
+            or type(book.title) ~= "string" or not positiveInteger(book.lastRead)
+            or (book.readStatus ~= "READING" and book.readStatus ~= "RE_READING") then
+            return false, nil, 502
+        end
+        seen[book.bookId] = true
+        -- Keep the local cache independent of arbitrary fields from a remote server.
+        items[i] = {
+            bookId=book.bookId, bookFileId=book.bookFileId, fileFormat=book.fileFormat,
+            title=book.title:gsub("%c"," "), lastRead=book.lastRead, readStatus=book.readStatus,
+            author=type(book.author) == "string" and book.author:gsub("%c"," ") or nil,
+            fileSizeKb=positiveInteger(book.fileSizeKb) and book.fileSizeKb or nil,
+            page=positiveInteger(book.page) and book.page or nil,
+            percentage=type(book.percentage) == "number" and book.percentage >= 0 and book.percentage <= 100
+                and book.percentage or nil,
+        }
+    end
+    if #items ~= #data.items then return false, nil, 502 end
+    return true, {items=items, truncated=data.truncated,cachedAt=tonumber(data.cachedAt)}, code
+end
+
+function APIClient:getCapabilities()
+    local ok, code, data = self:request("GET", self:_apiPath("/capabilities"), nil, nil, 5)
+    if not ok or type(data) ~= "table" or data.apiVersion ~= "v2" or type(data.features) ~= "table" then
+        return nil, code
+    end
+    local features = {}
+    for _, name in ipairs({"shelfDeltaV1", "shelfSnapshotV1", "progressRevisionV1", "progressHistoryV1", "regularShelfList",
+        "magicShelfSync", "regularShelfMembershipWrite", "metadataApiSync", "readingSessions", "continueReadingV1"}) do
+        if type(data.features[name]) == "boolean" then features[name] = data.features[name] end
+    end
+    features.shelfSnapshotV1 = features.shelfSnapshotV1 == true
+    features.progressRevisionV1 = features.progressRevisionV1 == true
+    features.progressHistoryV1 = features.progressHistoryV1 == true
+    features.continueReadingV1 = features.continueReadingV1 == true
+    return features, code
+end
+
+function APIClient:getShelfChanges(id, kind, base, cached)
+    return ShelfDelta.fetch(self, id, kind, base, cached and self.device_token~=nil)
+end
+
+function APIClient:getShelfBooks(shelf_id, shelf_type, use_snapshot)
     local normalized_type = normalizeShelfType(shelf_type)
-    if normalized_type == "magic" then return false, "Magic shelves are not supported by Adapter V2", 501 end
+    if normalized_type == "magic" then
+        local ok, data, code = self:getShelfChanges(shelf_id, "magic")
+        return ok, ok and data.books or data, code
+    end
     local primary_path = self:_apiPath("/shelves/" .. tostring(shelf_id) .. "/items")
     local page_size = 100 -- Adapter V2 caps each response at 100 books.
     local books, seen_ids = {}, {}
     local offset = 0
+    local token, total
     while true do
         local path = primary_path .. "?limit=" .. page_size .. "&offset=" .. offset
+        if token or (offset == 0 and use_snapshot ~= false) then
+            path = path .. "&snapshot=" .. (token or "start")
+        end
         local success, code, response = self:request("GET", path, nil, nil, math.max(30, self.timeout))
         if not success then return false, response or ("HTTP " .. tostring(code or "?")), code end
         if type(response) ~= "table" then return false, "Invalid Adapter shelf response", code end
         local page = response.content or response.items or response
-        if type(page) ~= "table" or next(page) ~= nil and page[1] == nil then
+        if token or use_snapshot == true or response.snapshotId ~= nil or response.total ~= nil or response.offset ~= nil then
+            local id, count = response.snapshotId, response.total
+            if type(id) ~= "string" or #id ~= 32 or not id:match("^[0-9a-f]+$")
+                or type(count) ~= "number" or count < 0 or count > 50000 or count % 1 ~= 0
+                or response.offset ~= offset or type(response.items) ~= "table"
+                or #response.items ~= math.min(page_size, count - offset)
+                or (token and (id ~= token or total ~= count)) or (not token and offset ~= 0) then
+                return false, "Incomplete or changed shelf snapshot. Sync again.", code
+            end
+            token, total, page = id, count, response.items
+        end
+        if type(page) ~= "table" or #page > page_size or next(page) ~= nil and page[1] == nil then
             return false, "Invalid Adapter shelf response", code
         end
         -- Overlap adjacent pages so a shifted or repeated page is never used for cleanup.
         local start = 1
-        if offset > 0 then
+        if not token and offset > 0 then
             local boundary = self:normalizeShelfBookObject(page[1])
             if not boundary or boundary.bookId ~= books[#books].bookId then
                 return false, "Adapter shelf changed while loading. Try syncing again.", code
@@ -1024,14 +1195,19 @@ function APIClient:getShelfBooks(shelf_id, shelf_type)
         end
         for i = start, #page do
             local book = self:normalizeShelfBookObject(page[i])
-            if not book or not book.bookId or seen_ids[book.bookId] then
+            if not book or not book.bookId or book.bookId < 1 or book.bookId % 1 ~= 0 or seen_ids[book.bookId] then
                 return false, "Adapter returned invalid or duplicate shelf book IDs", code
             end
             seen_ids[book.bookId] = true
             books[#books + 1] = book
         end
-        if #page < page_size then return true, books, code end
-        offset = offset + #page - 1
+        if token then
+            if #books == total then return true, books, code end
+            offset = #books
+        else
+            if #page < page_size then return true, books, code end
+            offset = offset + #page - 1
+        end
     end
 end
 
@@ -1039,8 +1215,8 @@ function APIClient:getBooksInShelf(shelf_id, shelf_type)
     return self:getShelfBooks(shelf_id, shelf_type)
 end
 
-function APIClient:resolveDownloadHash(book_id, hinted_hash, timeout_sec)
-    if type(hinted_hash) == "string" then
+function APIClient:resolveDownloadHash(book_id, hinted_hash, timeout_sec, expected_file_id)
+    if not expected_file_id and type(hinted_hash) == "string" then
         hinted_hash = hinted_hash:match("^%s*(.-)%s*$")
         -- KOReader/LuaJIT can stringify a function-valued metadata field as
         -- `function: 0x...`. That is not a content hash; ignore it and ask the
@@ -1052,7 +1228,10 @@ function APIClient:resolveDownloadHash(book_id, hinted_hash, timeout_sec)
     local success, code, response = self:request(
         "GET", self:_apiPath("/books/" .. normalizeNumericId(book_id) .. "/hash"), nil, nil, timeout_sec
     )
-    if not success then return nil, response or ("HTTP " .. tostring(code or "?")) end
+    if not success then return nil, response or ("HTTP " .. tostring(code or "?")), code end
+    if expected_file_id and (type(response) ~= "table" or response.bookFileId ~= expected_file_id) then
+        return nil, "The primary file changed", 409
+    end
     if type(response) ~= "table" or tonumber(response.bookId) ~= tonumber(book_id)
         or type(response.bookHash) ~= "string" or response.bookHash == "" then
         return nil, "Adapter did not return a verified hash for this book"
@@ -1100,12 +1279,15 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
 
     local tmp_path = dest_path .. ".tmp"
     local expected_format = inferExpectedFormat(opts.expected_format, dest_path)
+    local verified=self.reader_route~=nil
     local file, err = io.open(tmp_path, "wb")
     if not file then
         return false, "Cannot open temp file: " .. tostring(err)
     end
 
-    local url = self.server_url .. download_path
+    local endpoint=Route.choose(self)
+    if not endpoint then file:close() os.remove(tmp_path) return false,"No verified Adapter route" end
+    local url = endpoint .. download_path
     self:log("info", "GrimmLink API: GET (binary)", url)
 
     -- Auto-scale timeout based on expected file size.
@@ -1169,19 +1351,29 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
     end
 
     -- Use a custom sink instead of ltn12.sink.file so we can track progress.
-    local ok, code, response_headers = performHttp(self, protocol, {
-        url = url,
-        method = "GET",
-        headers = {
-            ["Authorization"] = "Bearer " .. self.session_token,
-            ["Accept"] = "application/octet-stream",
-        },
-        sink = progress_sink,
-        _grimmlink_output_path = tmp_path,
-        _grimmlink_prepare_direct = close_file,
-        _grimmlink_on_direct = function(bytes) bytes_written = bytes end,
-    }, timeout)
-
+    local ok,code,response_headers,checksum
+    if verified then
+        close_file()
+        os.remove(tmp_path)
+        local transferred,reason,size,sha=require("grimmlink_verified_download").fetch(self,endpoint,download_path,
+            tmp_path,timeout,opts,function(req,limit) return performHttp(self,protocol,req,limit) end)
+        if not transferred then return false,reason end
+        ok,code,bytes_written,checksum=true,200,size,sha
+    else
+        ok, code, response_headers = performHttp(self, protocol, {
+            url = url,
+            method = "GET",
+            headers = {
+                ["Authorization"] = "Bearer " .. self.session_token,
+                ["Accept"] = "application/octet-stream",
+            },
+            redirect = false,
+            sink = progress_sink,
+            _grimmlink_output_path = tmp_path,
+            _grimmlink_prepare_direct = close_file,
+            _grimmlink_on_direct = function(bytes) bytes_written = bytes end,
+        }, timeout)
+    end
     -- Fire one final progress update so the UI shows 100%.
     if on_progress and bytes_written > 0 then
         on_progress(bytes_written, total_bytes or bytes_written)
@@ -1257,7 +1449,7 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
         return false, "Failed to save file: " .. tostring(rename_err)
     end
 
-    return true, nil
+    return true, nil, checksum
 end
 
 -- ---------------------------------------------------------------------------
@@ -1326,6 +1518,7 @@ end
 --- Start a JSON GET in a background HTTP process.
 --- Returns a pollable handle, or nil + an error string.
 function APIClient:startAsyncJSONGet(path, opts)
+    if self.device_token then return nil,"Use the native reader transport" end
     opts = opts or {}
     if not self.server_url or self.server_url == "" then
         return nil, "Server URL not configured"
@@ -1603,6 +1796,7 @@ end
 --- Check if async download is available (curl or wget + ffi.C.system).
 -- Caches the result so the check runs only once per session.
 function APIClient:isAsyncDownloadAvailable()
+    if self.device_token then return false end
     if self._async_available ~= nil then
         return self._async_available
     end
@@ -1633,6 +1827,7 @@ end
 --- return a non-zero wait status for a successful shell probe. The script itself
 --- selects curl, wget, or Android BusyBox and reports exit 127 when none exists.
 function APIClient:isAsyncJSONGetAvailable()
+    if self.device_token then return false end
     if self._async_json_get_available ~= nil then
         return self._async_json_get_available
     end
@@ -1647,6 +1842,7 @@ end
 --- Start a background download and return a handle for polling.
 -- Returns: handle table, or nil + error string.
 function APIClient:startAsyncDownload(book_id, dest_path, opts)
+    if self.device_token then return nil,"Use the native reader transport" end
     opts = opts or {}
     if not self.server_url or self.server_url == "" then
         return nil, "Server URL not configured"
@@ -1903,9 +2099,19 @@ function APIClient:cancelAsyncDownload(handle)
     end
 end
 
+function APIClient:addReadingBookToShelf(shelf_id, book_id)
+    if not positiveInteger(shelf_id) or not positiveInteger(book_id) then return false, nil, 400 end
+    local path = self:_apiPath("/shelves/" .. normalizeNumericId(shelf_id) .. "/items/" .. normalizeNumericId(book_id))
+    local ok, code, row = self:request("PUT", path, nil, nil, 15)
+    if not ok then return false, nil, code end
+    if type(row) ~= "table" or row.shelfType ~= "regular" or row.shelfId ~= shelf_id
+        or row.bookId ~= book_id or row.added ~= true then return false, nil, 502 end
+    return true, nil, code
+end
+
 function APIClient:removeBookFromShelf(shelf_id, book_id, shelf_type)
     local normalized_type = normalizeShelfType(shelf_type)
-    if normalized_type == "magic" then return false, "Magic shelves are not supported by Adapter V2", 501 end
+    if normalized_type == "magic" then return false, "Magic shelves are read-only", 501 end
     local path = self:_apiPath("/shelves/" .. tostring(shelf_id) .. "/items/" .. tostring(book_id))
     local success, code, response = self:request("DELETE", path)
 

@@ -1,6 +1,59 @@
 # Changelog
 
-## Unreleased
+# [v4.0.0]
+
+For paired readers, upgrade to Adapter 1.0.2 before installing this release. Back up the plugin settings and database first.
+
+### 4.0.0
+
+- Add a monochrome GrimmLink Shelf Sync icon to the SimpleUI Quick Action picker. Select the existing Sync Shelf action to use it.
+
+- Show immediate feedback for Sync Center actions and two stages for Sync All. Run manual queue requests through the Adapter worker, allow stopping between requests, and keep Android responsive while connecting.
+- Show download speed and SHA-256 verification separately, keep resumed progress and UTF-8 titles intact, and process input during large file checks. Log first chunk timing and byte counts for Android downloads.
+- Preserve the extension and book ID when shortening long UTF-8 filenames so Android can publish verified files.
+
+- Verify the Adapter using a signed connect response. Race LAN and Tailscale IPv4 HTTP endpoints without inspecting the SSID. Accept optional alternate addresses only after confirmation.
+- Compare a compact inventory before opening local mappings. Check per-device upload receipts. Preserve manual live verification for removal and conflict decisions.
+- Resume interrupted transfers on the reader. Verify the entire file using SHA-256 and retain original editions. Offer explicit EPUB reading-data transfer with anchor checks and a mapping rollback.
+- Add Library Repair, storage estimates, last verified route latency, edition review and battery-aware wake sync.
+
+### 3.7.0
+
+- Keep local position and metadata changes pending while the Adapter retries delivery. Distinguish queued items from confirmed uploads in Sync Center and review conflicts using live data.
+- Retry after wake as the network returns.
+
+### 3.6.0
+
+- Read cached shelf catalogs, shelf deltas and Continue Reading from paired Adapters. Show cached data explicitly and require fresh data for cleanup.
+
+### 3.5.0
+
+- Pair with a one-time code. Check the Adapter in one request and show background Grimmory status separately. Support Auto, Local Only and Remote Only with a trusted alternate address. Keep KOSync Login available.
+
+### 3.4.0
+
+- Introduce six library actions and six reader actions. Move configuration and maintenance into grouped Settings. Review errors and retry failed downloads in Sync Center.
+- Select multiple regular and read-only Magic Shelves. Merge shared books into one sequential queue with a mapping per shelf.
+- Use Adapter 0.5 revisions for Delta Sync and offer Force Full Sync. Keep regular shelf compatibility with older Adapters.
+- Keep local files by default. Pause cleanup when a Magic Shelf is unavailable. Require review and a fresh membership check for managed file deletion.
+
+### 3.3.0
+
+- Add Continue Reading in the main menu, Sync Center and KOReader dispatcher. Browse up to 20 current books from Adapter 0.4 and reopen previously verified local files offline.
+- Check a missing book against the selected regular shelf. Adding it to Grimmory and applying Shelf Sync are separate choices. Guard against changed files, account switches and pending removals.
+
+### 3.2.0
+
+- Open Sync Center from GrimmLink or a KOReader gesture. Check pending work, paused progress, failed downloads and recent results locally.
+- Preview regular shelf changes and download sizes before applying them. Verify membership again after confirmation. Downloads remain sequential.
+- Review up to 25 local positions per book offline or load successful uploads from Adapter 0.3. Save the current position before restoring a selected entry.
+
+### 3.1.0
+
+- Pause conflicting progress uploads across restarts. Review the latest local and remote positions before resuming. Recheck the remote revision before a confirmed local write.
+- Use Adapter 0.2 shelf snapshots when supported. Validate page boundaries, totals and book identities before planning. Recheck membership before local cleanup when there are removal candidates.
+- Retry failed downloads from the completion dialog or Shelf Sync Settings using fresh membership and file details. Retrying a subset never triggers shelf cleanup.
+- Detect Adapter features during Test Connection and Shelf Sync. Disable unavailable controls and keep legacy V2 paging available.
 
 # [v3.0.10]
 

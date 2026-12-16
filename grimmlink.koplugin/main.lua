@@ -54,12 +54,17 @@ local RuntimeController = _glRequire("grimmlink_runtime_controller")
 local TrackingController = _glRequire("grimmlink_tracking_controller")
 local MagicShelfController = _glRequire("grimmlink_magic_shelf_controller")
 local FileManagerActions = _glRequire("grimmlink_filemanager_actions")
+local DirectConnect = _glRequire("grimmlink_direct_connect")
 local ConnectionController = _glRequire("grimmlink_connection_controller")
 local _ok_handoff, SocketHandoff = pcall(require, "grimmlink_socket_handoff")
 local SettingsController = _glRequire("grimmlink_settings_controller")
 local MenuBuilder = _glRequire("grimmlink_menu_builder")
 local LifecycleController = _glRequire("grimmlink_lifecycle_controller")
 local ShelfController = _glRequire("grimmlink_shelf_controller")
+local SyncCenter = _glRequire("grimmlink_sync_center")
+local ContinueReading = _glRequire("grimmlink_continue_reading")
+local ShelfCollection = _glRequire("grimmlink_shelf_collection")
+local ShelfPreview = _glRequire("grimmlink_shelf_preview")
 
 local _ = require("gettext")
 local T = ffiutil.template
@@ -401,7 +406,7 @@ local function normalizeManualReadStatus(value)
     return normalized
 end
 
-local function stableTextHash(value)
+local function stableTextHash(value, full_fallback)
     local text = safeToString(value)
     if text == "" then
         return ""
@@ -409,6 +414,10 @@ local function stableTextHash(value)
     local ok_sha2, sha2 = pcall(require, "ffi/sha2")
     if ok_sha2 and sha2 and type(sha2.md5) == "function" then
         return sha2.md5(text)
+    end
+    if full_fallback then
+        -- Never truncate a key that scopes local settings by account and book.
+        return "raw_" .. text
     end
     local fallback = text:gsub("%s+", " "):sub(1, 32)
     return fallback:gsub("[^%w%-_]", "_")
@@ -769,6 +778,9 @@ if SettingsController and type(SettingsController.install) == "function" then
         safeToString = safeToString,
     })
 end
+if DirectConnect then
+    DirectConnect.install(Grimmlink,{UIManager=UIManager,ButtonDialog=ButtonDialog,_=_})
+end
 if ConnectionController and type(ConnectionController.install) == "function" then
     ConnectionController.install(Grimmlink, {
         ButtonDialog = ButtonDialog,
@@ -860,6 +872,7 @@ end
 if PendingSyncController and type(PendingSyncController.install) == "function" then
     PendingSyncController.install(Grimmlink, {
         UIManager = UIManager,
+        ButtonDialog = ButtonDialog,
         _ = _,
         T = T,
         DEFAULTS = DEFAULTS,
@@ -1009,8 +1022,23 @@ if MetadataController and type(MetadataController.install) == "function" then
         UIManager = UIManager,
     })
 end
+if ShelfCollection then
+    ShelfCollection.install(Grimmlink, {ButtonDialog=ButtonDialog, UIManager=UIManager, _=_, T=T, stableTextHash=stableTextHash})
+end
+if ShelfPreview and type(ShelfPreview.install) == "function" then
+    ShelfPreview.install(Grimmlink, {ButtonDialog=ButtonDialog, UIManager=UIManager, _=_, T=T})
+end
+if SyncCenter and type(SyncCenter.install) == "function" then
+    SyncCenter.install(Grimmlink, {
+        InfoMessage = InfoMessage,
+        ButtonDialog = ButtonDialog, UIManager = UIManager, _ = _, T = T,
+        stableTextHash = stableTextHash, formatTimestamp = formatTimestamp, nowUtc = nowUtc,
+        ContinueReading = ContinueReading, lfs = lfs,
+    })
+end
 if ShelfController and type(ShelfController.install) == "function" then
     ShelfController.install(Grimmlink, {
+        stableTextHash = stableTextHash,
         ButtonDialog = ButtonDialog,
         ConfirmBox = ConfirmBox,
         Event = Event,
@@ -1032,6 +1060,8 @@ if ShelfController and type(ShelfController.install) == "function" then
 end
 if LifecycleController and type(LifecycleController.install) == "function" then
     LifecycleController.install(Grimmlink, {
+        DataStorage = DataStorage,
+        lfs = lfs,
         APIClient = APIClient,
         Database = Database,
         Deletion = Deletion,
