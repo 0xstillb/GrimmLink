@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-v3.0.10-111111?style=for-the-badge" />
+  <img alt="Version" src="https://img.shields.io/badge/version-v4.0.0-111111?style=for-the-badge" />
   <img alt="KOReader" src="https://img.shields.io/badge/KOReader-plugin-3A3A3A?style=for-the-badge" />
   <img alt="GrimmLink Adapter V2" src="https://img.shields.io/badge/Adapter-V2-6B46C1?style=for-the-badge" />
   <img alt="Status" src="https://img.shields.io/badge/status-active%20development-0E9F6E?style=for-the-badge" />
@@ -678,10 +678,10 @@ Recently completed stability work:
 ## 🏷️ Version
 
 ```text
-Version: v3.0.10
+Version: v4.0.0
 Type: release
-Commit: 896113d
-Build: 2026-12-07T00:04:04+07:00
+Commit: 8a8103e
+Build: 2026-12-16T20:40:09+07:00
 ```
 
 ---
