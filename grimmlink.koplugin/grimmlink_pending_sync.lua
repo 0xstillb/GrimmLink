@@ -35,8 +35,19 @@ function M:runQueueStep(plugin, method_name, limit, manual, job)
         return 0, 0, method_name .. "_unavailable"
     end
 
-    if job then job.stage = method_name end
-    local ok, synced, failed, paused = pcall(plugin[method_name], plugin, true, limit, manual, job and job.api)
+    local ok, synced, failed, paused
+    if job then
+        -- Lua 5.1 cannot yield through pcall. Isolate errors in each queue
+        -- with resume and forward each HTTP request to the job scheduler.
+        job.stage = method_name
+        local step = coroutine.create(plugin[method_name])
+        ok, synced, failed, paused = coroutine.resume(step, plugin, true, limit, manual, job.api)
+        while ok and coroutine.status(step) ~= "dead" do
+            ok, synced, failed, paused = coroutine.resume(step, coroutine.yield(synced))
+        end
+    else
+        ok, synced, failed, paused = pcall(plugin[method_name], plugin, true, limit, manual, nil)
+    end
     if not ok then
         return 0, 1, safeToString(synced)
     end
