@@ -66,10 +66,10 @@ function ShelfSync:new(db, api)
     return o
 end
 
--- Sanitize a filename: strip path separators, control chars, collapse spaces,
--- truncate to max_len characters.
+-- Leave room for collision counters and the verified download's staging suffix.
+local MAX_FILENAME_BYTES = 200
 local function sanitizeFilename(name, max_len)
-    max_len = max_len or 200
+    max_len = max_len or MAX_FILENAME_BYTES
     if not name or name == "" then return nil end
     -- Replace path separators and control characters with underscores
     local s = name:gsub("[/\\%c]", "_")
@@ -78,7 +78,11 @@ local function sanitizeFilename(name, max_len)
     -- Strip leading/trailing dots and spaces (dangerous on Windows)
     s = s:match("^[%. ]*(.-)[ %.]*$") or s
     if #s > max_len then
-        s = s:sub(1, max_len)
+        -- The byte after the cut must start a character, including on Android FUSE.
+        while max_len > 0 and s:byte(max_len + 1) >= 128 and s:byte(max_len + 1) < 192 do
+            max_len = max_len - 1
+        end
+        s = s:sub(1, max_len):gsub("[ %.]+$", "")
     end
     return s ~= "" and s or nil
 end
@@ -279,25 +283,28 @@ end
 -- Prefers the remote filename when use_original is true and remote_filename is set.
 -- Falls back to title + book_id + extension.
 function ShelfSync:buildSafeFilename(book_info, use_original)
-    if use_original and book_info.fileName and book_info.fileName ~= "" then
-        local sanitized = sanitizeFilename(book_info.fileName)
-        if sanitized then return sanitized end
-    end
-
     local ext = resolveBookFormat(book_info) or "epub"
-    local base = ""
-    if book_info.title and book_info.title ~= "" then
-        base = sanitizeFilename(book_info.title) or ("book_" .. tostring(book_info.bookId))
-    else
-        base = "book_" .. tostring(book_info.bookId)
+    local base = book_info.title
+    if use_original and book_info.fileName and book_info.fileName ~= "" then
+        local original = book_info.fileName
+        local sanitized = sanitizeFilename(original, #original)
+        if sanitized and #sanitized <= MAX_FILENAME_BYTES then return sanitized end
+        if sanitized then
+            local stem, original_ext = sanitized:match("^(.+)%.([%w]+)$")
+            base, ext = stem or sanitized, original_ext or ext
+        end
     end
-
-    return base .. "_" .. tostring(book_info.bookId) .. "." .. ext
+    local id = tostring(book_info.bookId)
+    if #ext > 16 or not ext:match("^[%w%+%-%.]+$") then return nil end
+    local suffix = "_" .. id .. "." .. ext
+    if #suffix >= MAX_FILENAME_BYTES then return nil end
+    base = sanitizeFilename(base, MAX_FILENAME_BYTES - #suffix) or ("book_" .. id)
+    return base .. suffix
 end
 
 -- Resolve the download directory.
 -- Uses the explicit setting if provided and writable; otherwise auto-detects.
-function ShelfSync:resolveDownloadDir(setting_value)
+function ShelfSync:resolveDownloadDir(setting_value, preview)
     if setting_value and setting_value ~= "" then
         local attr = lfs.attributes(setting_value)
         if attr and attr.mode == "directory" then
@@ -334,7 +341,7 @@ function ShelfSync:resolveDownloadDir(setting_value)
         local attr = lfs.attributes(dir)
         if attr and attr.mode == "directory" then
             local book_dir = joinPath(dir, "Book")
-            if ensureDirectory(book_dir) then
+            if preview or ensureDirectory(book_dir) then
                 return book_dir
             end
             return dir
@@ -343,7 +350,7 @@ function ShelfSync:resolveDownloadDir(setting_value)
 
     -- Last resort: settings dir
     local fallback_dir = joinPath(DataStorage:getSettingsDir(), "Book")
-    if ensureDirectory(fallback_dir) then
+    if preview or ensureDirectory(fallback_dir) then
         return fallback_dir
     end
     return DataStorage:getSettingsDir()
@@ -524,6 +531,13 @@ end
 
 -- Safely delete a tracked book and optionally its .sdr sidecar.
 -- Only deletes files where downloaded_by_grimmlink == 1.
+function ShelfSync:managedFileStamp(path)
+    if not path or path=="" then return end
+    local attr=lfs.attributes(path)
+    if not attr or attr.mode~="file" or not attr.size or not attr.modification then return end
+    return table.concat({path,attr.size,attr.modification,tostring(attr.ino)},"\n")
+end
+
 function ShelfSync:deleteLocalBook(entry, delete_sdr, download_dir)
     local managed_roots = buildManagedDeleteRoots(self, download_dir)
     if self.deletion and type(self.deletion.evaluateLocalDeletePolicy) == "function" then
@@ -1127,6 +1141,17 @@ local buildShelfIdSet
 --   cleanup        = { shelf_id, download_dir, delete_sdr, remote_delete_sync, sync_start },
 -- }
 -- On error the returned plan.result.errors is non-empty and download_queue is {}.
+local function writeMappings(db, row, targets)
+    if not targets then return db:upsertShelfSyncEntry(row) end
+    for _,s in ipairs(targets) do
+        local copy={}
+        for k,v in pairs(row) do copy[k]=v end
+        copy.shelf_id,copy.shelf_type=s.id,s.type
+        if db:upsertShelfSyncEntry(copy)==false then return false end
+    end
+    return true
+end
+
 function ShelfSync:prepareSyncPlan(opts)
     local default_result = { synced = 0, skipped = 0, failed = 0, deleted = 0, errors = {} }
     local default_plan = { result = default_result, download_queue = {}, cleanup = nil }
@@ -1215,17 +1240,26 @@ function ShelfSync:prepareSyncPlan(opts)
             result.errors[#result.errors + 1] = "Unexpected shelf books response"
             return plan
         end
-        if opts.on_fetched_remote_books and type(opts.on_fetched_remote_books) == "function" then
+        if not opts.preview and type(opts.on_fetched_remote_books) == "function" then
             pcall(opts.on_fetched_remote_books, remote_books)
+        end
+        if opts.retry_ids then
+            local subset = {}
+            for _, book in ipairs(remote_books) do
+                if opts.retry_ids[tostring(book.bookId or book.id or book.book_id)] then
+                    subset[#subset + 1] = book
+                end
+            end
+            remote_books = subset
         end
 
         sync_start = os.time()
-        download_dir = self:resolveDownloadDir(opts.download_dir)
+        download_dir = self:resolveDownloadDir(opts.download_dir, opts.preview)
         use_original = opts.use_original_filename ~= false
-        local remote_delete_sync = opts.remote_delete_sync ~= false
+        local remote_delete_sync = not opts.retry_ids and opts.remote_delete_sync ~= false
         local delete_sdr = opts.delete_sdr == true
         skip_download_ids = {}
-        local snapshot_token = computeShelfSnapshotToken(remote_books)
+        local snapshot_token = not opts.collection and not opts.retry_ids and computeShelfSnapshotToken(remote_books) or nil
         result.snapshot_token = snapshot_token
 
         plan.cleanup = {
@@ -1241,7 +1275,16 @@ function ShelfSync:prepareSyncPlan(opts)
         }
 
         local process_pending_cb = type(opts.process_pending_shelf_removals) == "function" and opts.process_pending_shelf_removals or nil
-        if remote_delete_sync and process_pending_cb then
+        if opts.preview then
+            result.preview_updates = {}
+            result.preview_pending = {}
+            if remote_delete_sync and self.db.getPendingShelfRemovals then
+                for _, entry in ipairs(self.db:getPendingShelfRemovals(shelf_id, shelf_type) or {}) do
+                    skip_download_ids[tostring(entry.book_id)] = true
+                    result.preview_pending[#result.preview_pending+1] = entry
+                end
+            end
+        elseif remote_delete_sync and process_pending_cb then
             local ok_cb = pcall(process_pending_cb, {
                 shelf_sync = self,
                 shelf_id = shelf_id,
@@ -1284,7 +1327,10 @@ function ShelfSync:prepareSyncPlan(opts)
         end
 
         local shelf_entries = {}
-        if type(self.db.getShelfMappingsByShelf) == "function" then
+        if opts.collection then
+            -- Collection assembly already indexed all mappings in a single read.
+            reusable_mapping_by_book=opts.collection.reusable or {}
+        elseif type(self.db.getShelfMappingsByShelf) == "function" then
             shelf_entries = self.db:getShelfMappingsByShelf(shelf_id, shelf_type) or {}
         else
             shelf_entries = self.db:getAllShelfSyncEntries(shelf_id, shelf_type) or {}
@@ -1297,8 +1343,8 @@ function ShelfSync:prepareSyncPlan(opts)
             end
         end
 
-        reusable_mapping_by_book = {}
-        if type(self.db.getAllShelfSyncEntries) == "function" then
+        reusable_mapping_by_book = reusable_mapping_by_book or {}
+        if not opts.collection and type(self.db.getAllShelfSyncEntries) == "function" then
             local all_entries = self.db:getAllShelfSyncEntries() or {}
             for _, mapping in ipairs(all_entries) do
                 local key = tostring(mapping.book_id or "")
@@ -1308,7 +1354,7 @@ function ShelfSync:prepareSyncPlan(opts)
             end
         end
 
-        if opts.previous_snapshot_token
+        if not opts.preview and opts.previous_snapshot_token
             and snapshot_token
             and tostring(opts.previous_snapshot_token) == tostring(snapshot_token) then
             local remote_book_ids = {}
@@ -1384,6 +1430,38 @@ function ShelfSync:prepareSyncPlan(opts)
         }
     end
 
+    local function updateMapping(row)
+        if opts.collection then
+            local id=tostring(row.book_id)
+            local targets=opts.collection.memberships[id]
+            for _,s in ipairs(targets) do
+                local old=opts.collection.tracked[s.type.."/"..s.id.."/"..id]
+                if not old or old.local_path~=row.local_path or old.remote_title~=row.remote_title
+                    or old.remote_author~=row.remote_author or old.remote_filename~=row.remote_filename
+                    or old.remote_format~=row.remote_format or old.remote_language~=row.remote_language
+                    or old.remote_series_name~=row.remote_series_name
+                    or tonumber(old.remote_series_number)~=tonumber(row.remote_series_number)
+                    or tonumber(old.remote_file_size_kb)~=tonumber(row.remote_file_size_kb) then
+                    if opts.preview then result.preview_updates[id]=row
+                    elseif writeMappings(self.db,row,targets)==false then
+                        recordBookIssue(result,row.book_id,row.remote_title,"Cannot save shelf mappings")
+                    end
+                    break
+                end
+            end
+            return
+        end
+        if not opts.preview then return self.db:upsertShelfSyncEntry(row) end
+        local old = shelf_entry_by_book[tostring(row.book_id)]
+        if not old or old.local_path ~= row.local_path or old.remote_series_name ~= row.remote_series_name
+            or old.remote_title ~= row.remote_title or old.remote_author ~= row.remote_author
+            or old.remote_filename ~= row.remote_filename or old.remote_format ~= row.remote_format
+            or tonumber(old.remote_file_size_kb) ~= tonumber(row.remote_file_size_kb)
+            or tonumber(old.remote_series_number) ~= tonumber(row.remote_series_number)
+            or old.remote_language ~= row.remote_language then
+            result.preview_updates[tostring(row.book_id)] = row
+        end
+    end
     local total_books = #remote_books
     if state.next_index <= 1 then
         progress("Processing " .. total_books .. " books in shelf...")
@@ -1420,13 +1498,19 @@ function ShelfSync:prepareSyncPlan(opts)
             end
         end
 
+        local targets=opts.collection and opts.collection.memberships[tostring(book_id)]
+        local download_dir=download_dir
+        if targets and targets[1].type=="magic" and opts.collection.magic_dir then
+            download_dir=self:resolveDownloadDir(opts.collection.magic_dir,opts.preview)
+        end
         if entry_ok and book_id then
             local book_id_key = tostring(book_id)
             should_continue = skip_download_ids[book_id_key] == true
 
-            existing = shelf_entry_by_book[book_id_key]
+            -- Reuse any shelf mapping with fresh metadata for collections.
+            if not opts.collection then existing = shelf_entry_by_book[book_id_key] end
             if not should_continue and existing then
-                self.db:upsertShelfSyncEntry({
+                updateMapping({
                     book_id = book_id,
                     shelf_id = shelf_id,
                     shelf_type = shelf_type,
@@ -1468,7 +1552,7 @@ function ShelfSync:prepareSyncPlan(opts)
                     if cached_path and cached_path ~= "" then
                         local cached_attr = lfs.attributes(cached_path)
                         if cached_attr and cached_attr.mode == "file" then
-                            self.db:upsertShelfSyncEntry({
+                            updateMapping({
                                 book_id = book_id,
                                 shelf_id = shelf_id,
                                 shelf_type = shelf_type,
@@ -1495,10 +1579,11 @@ function ShelfSync:prepareSyncPlan(opts)
 
             if not should_continue then
                 local mapping = reusable_mapping_by_book[book_id_key]
+                if opts.collection and opts.collection.changed[book_id_key] then mapping=nil end
                 if mapping and mapping.local_path and mapping.local_path ~= "" then
                     local mapped_attr = lfs.attributes(mapping.local_path)
                     if mapped_attr and mapped_attr.mode == "file" then
-                        self.db:upsertShelfSyncEntry({
+                        updateMapping({
                             book_id = book_id,
                             shelf_id = shelf_id,
                             shelf_type = shelf_type,
@@ -1535,10 +1620,10 @@ function ShelfSync:prepareSyncPlan(opts)
                 local candidate_path = download_dir .. sep .. filename
 
                 local candidate_attr = lfs.attributes(candidate_path)
-                if candidate_attr and candidate_attr.mode == "file" then
+                if candidate_attr and candidate_attr.mode == "file" and not opts.collection then
                     local close_size = isReasonablyCloseSize(candidate_attr.size, book.fileSizeKb)
                     if close_size or (existing and (existing.local_path == nil or existing.local_path == "")) then
-                        self.db:upsertShelfSyncEntry({
+                        updateMapping({
                             book_id = book_id,
                             shelf_id = shelf_id,
                             shelf_type = shelf_type,
@@ -1555,7 +1640,7 @@ function ShelfSync:prepareSyncPlan(opts)
                             last_seen_in_shelf_at = sync_start,
                             downloaded_by_grimmlink = 1,
                         })
-                        if self.db.saveBookCache then
+                        if not opts.preview and self.db.saveBookCache then
                             self.db:saveBookCache(candidate_path, "", book_id, book.title, book.author)
                         end
                         result.skipped = result.skipped + 1
@@ -1573,7 +1658,21 @@ function ShelfSync:prepareSyncPlan(opts)
                 recordBookIssue(result, book_id, book.title, "Invalid filename for bookId=" .. tostring(book_id))
             else
                 local dest_path = uniquePath(download_dir, filename)
+                if opts.collection then
+                    state.reserved=state.reserved or {}
+                    local n=1
+                    while state.reserved[dest_path] do
+                        n=n+1
+                        dest_path=uniquePath(download_dir,tostring(n).."-"..filename)
+                    end
+                    state.reserved[dest_path]=true
+                end
                 plan.download_queue[#plan.download_queue + 1] = {
+                    previous_path = opts.collection and opts.collection.changed[book_id_key]
+                        and opts.collection.reusable[book_id_key] and opts.collection.reusable[book_id_key].local_path or nil,
+                    memberships = targets,
+                    download_dir = download_dir,
+                    stamp_key = targets and opts.collection.stamp_prefix and (opts.collection.stamp_prefix..book_id),
                     book      = book,
                     book_id   = book_id,
                     shelf_type = shelf_type,
@@ -1635,13 +1734,14 @@ function ShelfSync:downloadItemToFile(item, download_opts, api, staging_path)
         dl_opts.expected_format = resolved_format
     end
 
-    local dl_ok, dl_err = (api or self.api):downloadBookToFile(book_id, staging_path or item.dest_path, dl_opts)
+    local dl_ok, dl_err, checksum = (api or self.api):downloadBookToFile(book_id, staging_path or item.dest_path, dl_opts)
     if not dl_ok then
         local err = "Failed to download bookId=" .. tostring(book_id) .. ": " .. tostring(dl_err)
         logger.warn("GrimmLink ShelfSync:", err)
         return false, err
     end
-    return true
+    item.verified_sha=checksum
+    return true,nil,nil,{checksum=checksum}
 end
 
 --- Start an async (non-blocking) download for one book.
@@ -1669,7 +1769,7 @@ end
 function ShelfSync:recordDownload(item, shelf_id, sync_start, downloaded_files_to_refresh, downloaded_files_to_refresh_set)
     if not item then return end
     local book = item.book or {}
-    self.db:upsertShelfSyncEntry({
+    local saved=writeMappings(self.db,{
         book_id              = item.book_id,
         shelf_id             = shelf_id,
         shelf_type           = normalizeShelfType(item.shelf_type),
@@ -1685,7 +1785,16 @@ function ShelfSync:recordDownload(item, shelf_id, sync_start, downloaded_files_t
         downloaded_at        = os.time(),
         last_seen_in_shelf_at = sync_start,
         downloaded_by_grimmlink = 1,
-    })
+    },item.memberships)
+    if saved==false then error("Cannot save shelf mappings") end
+    if item.previous_path and item.previous_path~=item.dest_path and item.stamp_key then
+        self.db:savePluginSetting(item.stamp_key.."/previous",{old=item.previous_path,new=item.dest_path,
+            title=book.title,id=item.book_id,at=os.time(),previous=self.db:getPluginSetting(item.stamp_key)})
+    end
+    if item.stamp_key then
+        local stamp=self:managedFileStamp(item.dest_path)
+        if stamp then self.db:savePluginSetting(item.stamp_key,{stamp=stamp,file=book.bookFileId,sha=item.verified_sha,size=book.fileSizeKb,revision=book.fileRevision}) end
+    end
     if self.db.saveBookCache then
         self.db:saveBookCache(item.dest_path, "", item.book_id, book.title, book.author)
     end
@@ -1867,6 +1976,46 @@ local function buildCleanupEntries(sync, cleanup, shelf_type)
     return entries
 end
 
+function ShelfSync:describePreview(plan, books)
+    local cleanup = plan.cleanup
+    local preview = {downloads={}, updates={}, removals={}, pending=plan.result.preview_pending, kb=0, unknown=0}
+    local members = {}
+    for _, book in ipairs(books) do members[tostring(book.bookId)] = true end
+    for _, item in ipairs(plan.download_queue) do
+        preview.downloads[#preview.downloads+1] = item
+        local kb = tonumber(item.book.fileSizeKb)
+        if kb and kb > 0 then preview.kb = preview.kb + kb else preview.unknown = preview.unknown+1 end
+        plan.result.preview_updates[tostring(item.book_id)] = nil
+    end
+    for _, entry in pairs(plan.result.preview_updates) do preview.updates[#preview.updates+1] = entry end
+    if cleanup.remote_delete_sync then
+        for _, entry in ipairs(buildCleanupEntries(self, cleanup, cleanup.shelf_type)) do
+            if not members[tostring(entry.book_id)] then
+                local shared = self.db.isBookTrackedInOtherShelf and
+                    self.db:isBookTrackedInOtherShelf(entry.book_id, entry.shelf_id, entry.shelf_type)
+                preview.removals[#preview.removals+1] = {
+                    book_id=entry.book_id, shelf_id=entry.shelf_id, title=entry.remote_title, id=entry.id,
+                    local_path=entry.local_path, file=not shared and entry.downloaded_by_grimmlink == 1,
+                }
+            end
+        end
+    end
+    return preview
+end
+
+local function cleanupCandidate(entry, cleanup)
+    return entry._grimmlink_orphaned_shelf_mapping == true or entry.last_seen_in_shelf_at == nil
+        or entry.last_seen_in_shelf_at < cleanup.sync_start
+end
+
+function ShelfSync:needsCleanupVerification(cleanup)
+    if not self.db or not self.db.getAllShelfSyncEntries then return false end
+    for _, entry in ipairs(buildCleanupEntries(self, cleanup, normalizeShelfType(cleanup.shelf_type))) do
+        if cleanupCandidate(entry, cleanup) then return true end
+    end
+    return false
+end
+
 --- Phase 3: Delete local files for books removed from the remote shelf.
 -- cleanup table comes from prepareSyncPlan().cleanup.
 -- result  table is the running result accumulator.
@@ -1918,10 +2067,14 @@ function ShelfSync:runCleanupPhaseBatch(cleanup, result, cleanup_state, max_item
         processed = processed + 1
 
         local orphaned_mapping = entry._grimmlink_orphaned_shelf_mapping == true
-        if orphaned_mapping or entry.last_seen_in_shelf_at == nil or entry.last_seen_in_shelf_at < cleanup.sync_start then
+        if cleanupCandidate(entry, cleanup)
+            and not (cleanup.verified_members and cleanup.verified_members[tostring(entry.book_id)]) then
             local tracked_elsewhere = self.db.isBookTrackedInOtherShelf
                 and self.db:isBookTrackedInOtherShelf(entry.book_id, entry.shelf_id, entry.shelf_type)
-            if tracked_elsewhere then
+            local remove_file = not tracked_elsewhere and entry.downloaded_by_grimmlink == 1
+            if cleanup.allow_cleanup and not cleanup.allow_cleanup(entry, remove_file) then
+                if progress_fn then progress_fn("Cleanup changed since preview. Skipping this item.") end
+            elseif tracked_elsewhere then
                 if self.db.removeShelfMappingOnly then
                     self.db:removeShelfMappingOnly(entry.book_id, entry.shelf_id, entry.shelf_type)
                 else

@@ -175,6 +175,104 @@ describe("GrimmLink API client", function()
         client.session_token = "test-token"
     end)
 
+    it("reselects a stale route on a read and never races or replays writes",function()
+        client.device_token="glr_test"
+        client.reader_route={id="reader"}
+        client.route_result={at=os.time()}
+        local calls=0
+        client._performRequest=function()
+            calls=calls+1
+            if calls==2 then return {success=true,code=200,response={}} end
+            return {success=false,transport_error=true,response="timeout"}
+        end
+        assert.is_true((client:request("GET","/books")))
+        assert.are.equal(2,calls)
+        client.route_result={at=os.time()}
+        assert.is_false((client:request("POST","/books")))
+        assert.are.equal(3,calls)
+    end)
+
+    it("checks paired connectivity with exactly one call despite upstream timeout",function()
+        client.device_token="glr_test"
+        client.session_token=client.device_token
+        local count=0
+        client._performRequest=function(_,url,method,path)
+            count=count+1
+            assert.matches("/device/connect$",path)
+            assert.are.equal("GET",method)
+            return {success=true,code=200,response={connected=true,features={},upstream={state="offline"}}}
+        end
+        local ok,r,code,details=client:checkConnection(30,12)
+        assert.is_true(ok)
+        assert.are.equal("offline",r.upstream.state)
+        assert.are.equal("direct",details.connection_stage)
+        assert.are.equal(1,count)
+        assert.is_false(client:isAsyncDownloadAvailable())
+        client:init("http://other","reader","secret-password",false)
+        assert.is_nil(client.session_token)
+        assert.is_nil(client.device_token)
+    end)
+
+    it("distinguishes queued, completed and live reviewed progress",function()
+        client.device_token="glr_test"
+        local sent={}
+        client.request=function(_,method,path)
+            sent[#sent+1]=path
+            if #sent==1 then return true,202,{status="queued",receipt="receipt"} end
+            return true,200,{readestProjection={status="synced"},nativeSync={status="skipped"}}
+        end
+        local item={bookHash="abc",fileFormat="PDF",currentPage=7,timestamp=100}
+        local ok,data,code=client:updateProgress(item)
+        assert.is_false(ok)
+        assert.are.equal(202,code)
+        assert.are.equal("queued",data.status)
+        assert.is_true(client:updateProgress(item))
+        item.reviewed=true
+        assert.is_true(client:updateProgress(item))
+        assert.matches("/device/uploads/progress/abc$",sent[1])
+        assert.are.equal(sent[1],sent[2])
+        assert.matches("/v2/progress/abc$",sent[3])
+    end)
+
+    it("prefers recent paired shelf snapshots and retries stale or absent data live",function()
+        client.device_token="glr_test"
+        local calls={}
+        client.request=function(_,method,path)
+            calls[#calls+1]=path
+            local old=path:find("/device/cache",1,true)
+            return true,200,{mode="full",shelfType="regular",shelfId=8,revision=string.rep("a",64),
+                snapshotId=string.rep("c",32),items={},total=0,offset=0,
+                cachedAt=old and 100 or nil,ageSeconds=old and 200 or nil}
+        end
+        local ok,data=client:getShelfChanges(8,"regular",nil,true)
+        assert.is_true(ok)
+        assert.is_nil(data.cachedAt)
+        assert.matches("/device/cache/regular/8$",calls[1])
+        assert.matches("/shelf%-sync/regular/8$",calls[2])
+    end)
+
+    it("only offers native reading positions for the requested book", function()
+        client.request = function(_, method, path)
+            assert.are.equal("GET", method)
+            assert.matches("/history$", path)
+            return true, 200, {bookHash="abc", items={
+                {position={format="EPUB", xpointer="/body/1"}, fraction=0.4},
+                {position={format="EPUB", cfi="epubcfi(/6/2)", page=2}},
+                {position={format="EPUB", xpointer="123"}},
+                {position={format="PDF", page=12}},
+                {position={format="PDF", page=0}},
+                {position={format="unknown", page=23}},
+            }}
+        end
+        local ok, rows = client:getProgressHistory("abc")
+        assert.is_true(ok)
+        assert.are.equal(2, #rows)
+        assert.are.equal("/body/1", rows[1].location)
+        assert.are.equal(40, rows[1].percentage)
+        assert.are.equal(12, rows[2].currentPage)
+        assert.is_false(client:getProgressHistory("other"))
+    end)
+
     it("hashes plain-text passwords into x-auth-key headers", function()
         local success = client:testAuth()
         assert.is_true(success)
@@ -610,6 +708,77 @@ describe("GrimmLink API client", function()
         assert.is_true(encoded_value.operationId:match("^[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+$") ~= nil)
     end)
 
+    it("preserves conflicts and sends both progress preconditions without force", function()
+        local revision = string.rep("f", 64)
+        client.request = function(_, method, path, payload)
+            assert.are.equal("PUT", method)
+            assert.are.equal(110, payload.expectedUpdatedAt)
+            assert.are.equal(revision, payload.expectedRevision)
+            assert.is_nil(payload.force)
+            return true, 200, { status = "conflict", conflictDetected = true, nativeSync = {status="skipped"} }
+        end
+        local ok, result = client:updateProgress({ bookHash = "book", fileFormat = "PDF", currentPage = 4,
+            timestamp = 200, expectedRevision = revision, expectedUpdatedAt = 110 })
+        assert.is_false(ok)
+        assert.is_true(result.conflictDetected)
+    end)
+
+    it("accepts zero progress and rejects malformed or duplicate reading list items", function()
+        local item = {bookId=3, bookFileId=12, title="Test", readStatus="READING", lastRead=100,
+            fileFormat="EPUB", percentage=0, verifiedHash="untrusted", local_path="untrusted"}
+        local data = {items={item},truncated=false}
+        client.request=function(_,method,path)
+            assert.are.equal("GET",method)
+            assert.are.equal("/api/grimmlink/v2/continue-reading?limit=20",path)
+            return true,200,data
+        end
+        local ok, result = client:getContinueReading()
+        assert.is_true(ok)
+        assert.are.equal(0,result.items[1].percentage)
+        assert.is_nil(result.items[1].verifiedHash)
+        assert.is_nil(result.items[1].local_path)
+        data.items[2] = item
+        assert.is_false(client:getContinueReading())
+        data.items[2] = nil
+        item.bookFileId = nil
+        assert.is_false(client:getContinueReading())
+    end)
+
+    it("rejects a different primary file and validates the exact shelf write response", function()
+        client.request=function(_,method,path)
+            assert.are.equal("/api/grimmlink/v2/books/3/hash",path)
+            return true,200,{bookId=3,bookFileId=9,bookHash="digest"}
+        end
+        local hash, err, code = client:resolveDownloadHash(3,"stale",15,8)
+        assert.is_nil(hash)
+        assert.are.equal(409,code)
+        assert.are.equal("digest",client:resolveDownloadHash(3,nil,15,9))
+        local added = {shelfId=4,bookId=3,shelfType="regular",added=true}
+        client.request=function(_,method,path)
+            assert.are.equal("PUT",method)
+            assert.are.equal("/api/grimmlink/v2/shelves/4/items/3",path)
+            return true,200,added
+        end
+        assert.is_true(client:addReadingBookToShelf(4,3))
+        added.bookId=55
+        assert.is_false(client:addReadingBookToShelf(4,3))
+        assert.is_false(client:addReadingBookToShelf(-1,3))
+    end)
+
+    it("detects V2 features without assuming old servers support snapshots", function()
+        client.request = function(_, method, path)
+            assert.are.equal("/api/grimmlink/v2/capabilities", path)
+            return true, 200, { apiVersion = "v2", features = { magicShelfSync = false, progressRevisionV1 = true } }
+        end
+        local caps = client:getCapabilities()
+        assert.is_false(caps.magicShelfSync)
+        assert.is_false(caps.shelfSnapshotV1)
+        assert.is_false(caps.continueReadingV1)
+        assert.is_true(caps.progressRevisionV1)
+        client.request = function() return false, 503 end
+        assert.is_nil(client:getCapabilities())
+    end)
+
     it("does not acknowledge a skipped native position as synced", function()
         next_http_response = { body = '{"nativeSync":{"status":"skipped"}}', code = 200 }
         local success = client:updateProgress({
@@ -617,6 +786,19 @@ describe("GrimmLink API client", function()
             timestamp = 1794225600,
         })
         assert.is_false(success)
+    end)
+
+    it("uses the Book API epoch only when that source supplied the selected position", function()
+        local payload = {source="book-api", bookUpdatedAt=200, updatedAt="1970-01-01T00:03:20Z",
+            position={format="PDF",page=5}, revision=string.rep("a",64)}
+        local ok, pos = client:normalizeProgressResponse("demo",payload,200)
+        assert.is_true(ok)
+        assert.are.equal(200,pos.timestamp)
+        assert.are.equal(payload.revision,pos.revision)
+        payload.source="koreader-native"
+        payload.updatedAt="2026-11-09T12:00:00Z"
+        local _, native = client:normalizeProgressResponse("demo",payload,200)
+        assert.are.equal(1794225600,native.timestamp)
     end)
 
     it("maps a V2 page pull without turning 0.33 percent into 33 percent", function()
@@ -629,8 +811,53 @@ describe("GrimmLink API client", function()
         assert.are.equal(55, progress.currentPage)
     end)
 
-    it("rejects magic shelves because V2 exposes regular shelves only", function()
-        local success, _, code = client:getShelves("magic")
+    it("merges delta and preserves the previous shelf until commit",function()
+        local base={revision=string.rep("a",64),total=2,books={{bookId=1,bookFileId=7},{bookId=2,bookFileId=8}}}
+        client.request=function(_,_,path)
+            assert.matches("regular/9%?since="..base.revision,path)
+            return true,200,{mode="delta",base=base.revision,shelfId=9,shelfType="regular",total=2,
+                revision=string.rep("b",64),removed={1},updated={{bookId=2,bookFileId=10}},
+                added={{bookId=3,bookFileId=11}}}
+        end
+        local ok,page=client:getShelfChanges(9,"regular",base)
+        assert.is_true(ok)
+        assert.are.equal(10,page.books[1].bookFileId)
+        assert.are.equal(3,page.books[2].bookId)
+        assert.are.equal(8,base.books[2].bookFileId)
+    end)
+
+    it("restarts invalid delta once, checking full page continuity and duplicate books",function()
+        local base={revision=string.rep("a",64),total=0,books={}}
+        local calls=0
+        client.request=function(_,_,path)
+            calls=calls+1
+            local response={mode="full",shelfId=2,shelfType="magic",revision=base.revision,total=2,
+                snapshotId=string.rep("b",32),offset=0,items={{bookId=3,bookFileId=1}}}
+            if calls==1 then
+                response.mode="delta"
+                response.base=base.revision
+                response.added,response.updated,response.removed={},{},{42}
+            elseif calls==2 then assert.matches("magic/2$",path)
+            else
+                assert.matches("offset=1$",path)
+                response.offset=1
+            end
+            return true,200,response
+        end
+        assert.is_false(client:getShelfChanges(2,"magic",base))
+        assert.are.equal(3,calls)
+    end)
+
+    it("lists magic shelves but rejects membership writes", function()
+        client.request=function(_,method,path)
+            assert.are.equal("GET",method)
+            assert.matches("/magic%-shelves$",path)
+            return true,200,{{type="magic",id=7,name="New"}}
+        end
+        local ok,rows=client:getShelves("magic")
+        assert.is_true(ok)
+        assert.are.equal("magic",rows[1].type)
+        local success, _, code = client:removeBookFromShelf(7, 10, "magic")
         assert.is_false(success)
         assert.are.equal(501, code)
     end)
@@ -794,6 +1021,41 @@ describe("GrimmLink API client", function()
         assert.are.equal("current-session", client.session_token)
     end)
 
+    it("reads 1000 books from ten stable snapshot pages including an exact final page", function()
+        local token, calls = string.rep("f", 32), 0
+        client.request = function(_, _, path)
+            local offset = calls * 100
+            assert.is_truthy(path:find("&offset=" .. offset .. "&snapshot=" .. (calls == 0 and "start" or token), 1, true))
+            local items = {}
+            for n = 1,100 do items[n] = {bookId = offset + n} end
+            calls = calls + 1
+            return true, 200, {snapshotId = token, total = 1000, offset = offset, items = items}
+        end
+        local ok, books = client:getShelfBooks(3, "regular", true)
+        assert.is_true(ok)
+        assert.are.equal(10, calls)
+        assert.are.equal(1000, #books)
+    end)
+
+    it("rejects expired, incomplete, mixed and duplicate snapshots without falling back mid-sync", function()
+        for _, mode in ipairs({"expired", "short", "changed", "duplicate", "legacy", "offset", "total"}) do
+            local token = string.rep("a", 32)
+            client.request = function(_, _, path)
+                if path:find("snapshot=start", 1, true) then
+                    local items = {}
+                    for n = 1,100 do items[n] = {bookId = n} end
+                    return true, 200, {snapshotId = token, total = 101, offset = 0, items = items}
+                end
+                if mode == "expired" then return false, 410, "expired" end
+                if mode == "legacy" then return true, 200, {{ bookId = 101 }} end
+                return true, 200, {snapshotId = mode == "changed" and string.rep("b", 32) or token,
+                    total = mode == "total" and 100 or 101, offset = mode == "offset" and 99 or 100,
+                    items = mode == "short" and {} or {{bookId = mode == "duplicate" and 1 or 101}}}
+            end
+            assert.is_false(client:getShelfBooks(3, "regular", true))
+        end
+    end)
+
     it("fetches all V2 shelf pages and omits KOReader JSON null values", function()
         local first_page = {}
         local json_null = function() end
@@ -813,7 +1075,7 @@ describe("GrimmLink API client", function()
         local ok, books = client:getShelfBooks(3, "regular")
         assert.is_true(ok)
         assert.are.same({
-            "/api/grimmlink/v2/shelves/3/items?limit=100&offset=0",
+            "/api/grimmlink/v2/shelves/3/items?limit=100&offset=0&snapshot=start",
             "/api/grimmlink/v2/shelves/3/items?limit=100&offset=99",
         }, paths)
         assert.are.equal(101, #books)

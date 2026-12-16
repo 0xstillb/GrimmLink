@@ -30,17 +30,18 @@ function M.new()
     return o
 end
 
-function M:runQueueStep(plugin, method_name, limit)
+function M:runQueueStep(plugin, method_name, limit, manual, job)
     if not plugin or type(plugin[method_name]) ~= "function" then
         return 0, 0, method_name .. "_unavailable"
     end
 
-    local ok, synced, failed = pcall(plugin[method_name], plugin, true, limit)
+    if job then job.stage = method_name end
+    local ok, synced, failed, paused = pcall(plugin[method_name], plugin, true, limit, manual, job and job.api)
     if not ok then
         return 0, 1, safeToString(synced)
     end
 
-    return normalizeCount(synced), normalizeCount(failed), nil
+    return normalizeCount(synced), normalizeCount(failed), nil, normalizeCount(paused)
 end
 
 function M:syncPendingNow(plugin, silent, opts)
@@ -73,11 +74,13 @@ function M:syncPendingNow(plugin, silent, opts)
         }
     end
 
+    plugin._adapter_accepted=0
     local step_errors = {}
-    local progress_synced, progress_failed, progress_err = self:runQueueStep(
+    local progress_synced, progress_failed, progress_err, progress_paused = self:runQueueStep(
         plugin,
         "syncPendingProgress",
-        opts.progress_limit
+        opts.progress_limit,
+        not silent, opts.job
     )
     if progress_err then
         step_errors[#step_errors + 1] = "Progress queue error: " .. progress_err
@@ -86,7 +89,7 @@ function M:syncPendingNow(plugin, silent, opts)
     local sessions_synced, sessions_failed, sessions_err = self:runQueueStep(
         plugin,
         "syncPendingSessions",
-        opts.session_limit
+        opts.session_limit, nil, opts.job
     )
     if sessions_err then
         step_errors[#step_errors + 1] = "Session queue error: " .. sessions_err
@@ -95,13 +98,14 @@ function M:syncPendingNow(plugin, silent, opts)
     local metadata_synced, metadata_failed, metadata_err = self:runQueueStep(
         plugin,
         "syncPendingMetadata",
-        opts.metadata_limit
+        opts.metadata_limit, nil, opts.job
     )
     if metadata_err then
         step_errors[#step_errors + 1] = "Metadata queue error: " .. metadata_err
     end
 
     local summary = {
+        adapter_queued = plugin._adapter_accepted,
         progress_synced = progress_synced,
         progress_failed = progress_failed,
         sessions_synced = sessions_synced,
@@ -109,22 +113,25 @@ function M:syncPendingNow(plugin, silent, opts)
         metadata_synced = metadata_synced,
         metadata_failed = metadata_failed,
         queue_remaining = self:getQueueSummaryCounters(plugin),
-        processed_total = progress_synced + progress_failed
+        progress_paused = progress_paused or 0,
+        processed_total = progress_synced + progress_failed + (progress_paused or 0)
             + sessions_synced + sessions_failed
             + metadata_synced + metadata_failed,
         step_errors = step_errors,
     }
 
-    if not silent then
+    if not silent and not opts.include_shelves then
+        local paused = plugin.db and plugin.db.isProgressPaused and plugin.db:getPendingProgressCount(true) or 0
         plugin:showMessage(T(
-            _("GrimmLink sync complete\nProgress: %1 synced, %2 failed\nSessions: %3 synced, %4 failed\nMetadata: %5 synced, %6 failed"),
+            _("GrimmLink sync results\nProgress: %1 synced, %2 failed\nSessions: %3 synced, %4 failed\nMetadata: %5 synced, %6 failed"),
             progress_synced,
             progress_failed,
             sessions_synced,
             sessions_failed,
             metadata_synced,
             metadata_failed
-        ), 4)
+        ) .. (summary.adapter_queued>0 and T(_("\nWaiting for Grimmory: %1"),summary.adapter_queued) or "")
+            .. (paused > 0 and T(_("\nAwaiting review: %1. Open the book and use Sync Reading Progress."), paused) or ""), 4)
     end
 
     return summary
@@ -211,7 +218,7 @@ function M:processPendingShelfRemovals(plugin, args)
     local remaining_entries = 0
 
     for _, entry in ipairs(pending_entries or {}) do
-        if entry.book_id then
+        if entry.book_id and (not args.allow_pending or args.allow_pending(entry)) then
             skip_download_ids[tostring(entry.book_id)] = true
             remaining_entries = remaining_entries + 1
 

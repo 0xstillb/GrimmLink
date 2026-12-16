@@ -256,6 +256,16 @@ function Grimmlink:addToMainMenu(menu_items)
                 },
             },
             {
+                id = "sync_center",
+                text = _("Sync Center"),
+                callback = function() self:showSyncCenter() end,
+            },
+            {
+                id = "continue_reading",
+                text = _("Continue Reading"),
+                callback = function() self:showContinueReading() end,
+            },
+            {
                 id = "sync_pending_now",
                 text = _("Sync Pending Now"),
                 callback = function() self:syncPendingNow(false) end,
@@ -263,11 +273,13 @@ function Grimmlink:addToMainMenu(menu_items)
             {
                 id = "force_metadata_reupload",
                 text = _("Force Metadata Re-upload"),
+                enabled_func = function() return (self:adapterFeatures() or {}).metadataApiSync ~= false end,
                 callback = function() self:forceMetadataResyncForCurrentBook() end,
             },
             {
                 id = "sync_shelf_now",
                 text = _("Sync Shelf Now"),
+                enabled_func = function() return (self:adapterFeatures() or {}).regularShelfList ~= false end,
                 callback = function() self:syncShelfNow(false) end,
             },
             {
@@ -302,44 +314,16 @@ function Grimmlink:addToMainMenu(menu_items)
                         text = _("Shelf Sync Settings"),
                         sub_item_table = {
                             {
+                                text = _("Retry Failed Downloads"),
+                                callback = function() self:retryFailedDownloads() end,
+                            },
+                            {
                                 text = _("Enable Shelf Sync"),
                                 keep_menu_open = true,
                                 checked_func = function() return self.shelf_sync_enabled end,
                                 callback = function()
                                     self.shelf_sync_enabled = not self.shelf_sync_enabled
                                     self:saveSetting("shelf_sync_enabled", self.shelf_sync_enabled)
-                                end,
-                            },
-                            {
-                                text_func = function()
-                                    local regular_name = self.selected_regular_shelf_name and self.selected_regular_shelf_name ~= "" and self.selected_regular_shelf_name or _("(none)")
-                                    return T(_("Select Regular Shelf: %1"), regular_name)
-                                end,
-                                callback = function() self:showShelfPicker(false, "regular") end,
-                            },
-                            {
-                                text_func = function()
-                                    local magic_name = self.selected_magic_shelf_name and self.selected_magic_shelf_name ~= "" and self.selected_magic_shelf_name or _("(none)")
-                                    return T(_("Select Magic Shelf: %1"), magic_name)
-                                end,
-                                callback = function() self:showShelfPicker(false, "magic") end,
-                            },
-                            {
-                                text = _("Enable Regular Shelf Sync"),
-                                keep_menu_open = true,
-                                checked_func = function() return self.sync_regular_shelf_enabled == true end,
-                                callback = function()
-                                    self.sync_regular_shelf_enabled = not (self.sync_regular_shelf_enabled == true)
-                                    self:saveSetting("sync_regular_shelf_enabled", self.sync_regular_shelf_enabled)
-                                end,
-                            },
-                            {
-                                text = _("Enable Magic Shelf Sync"),
-                                keep_menu_open = true,
-                                checked_func = function() return self.sync_magic_shelf_enabled == true end,
-                                callback = function()
-                                    self.sync_magic_shelf_enabled = not (self.sync_magic_shelf_enabled == true)
-                                    self:saveSetting("sync_magic_shelf_enabled", self.sync_magic_shelf_enabled)
                                 end,
                             },
                             {
@@ -379,6 +363,7 @@ function Grimmlink:addToMainMenu(menu_items)
                                         end,
                                     },
                                     {
+                                        enabled_func = function() return (self:adapterFeatures() or {}).magicShelfSync ~= false end,
                                         text_func = function()
                                             return T(
                                                 _("Separate magic shelf folder: %1"),
@@ -428,28 +413,6 @@ function Grimmlink:addToMainMenu(menu_items)
                                         end,
                                     },
                                     {
-                                        text = _("Fast Sync (Short Cache)"),
-                                        keep_menu_open = true,
-                                        checked_func = function() return self.shelf_fast_sync_enabled end,
-                                        callback = function()
-                                            self.shelf_fast_sync_enabled = not self.shelf_fast_sync_enabled
-                                            self:saveSetting("shelf_fast_sync_enabled", self.shelf_fast_sync_enabled)
-                                        end,
-                                    },
-                                    {
-                                        text_func = function()
-                                            return T(_("Cache Duration: %1s"), tonumber(self.shelf_fast_sync_cache_seconds) or 15)
-                                        end,
-                                        callback = function()
-                                            self:showNumberInput(_("Fast Sync Cache Seconds"), self.shelf_fast_sync_cache_seconds or 15, _("Recommended: 10-30"), function(value)
-                                                local normalized = math.floor(tonumber(value) or 15)
-                                                if normalized < 0 then normalized = 0 end
-                                                if normalized > 120 then normalized = 120 end
-                                                self:saveSetting("shelf_fast_sync_cache_seconds", normalized)
-                                            end)
-                                        end,
-                                    },
-                                    {
                                         text_func = function()
                                             return T(
                                                 _("Planning Batch Size: %1"),
@@ -476,6 +439,7 @@ function Grimmlink:addToMainMenu(menu_items)
                                         text = _("Two-way Delete Sync"),
                                         keep_menu_open = true,
                                         checked_func = function() return self.two_way_shelf_delete_sync end,
+                                        enabled_func = function() return (self:adapterFeatures() or {}).regularShelfMembershipWrite ~= false end,
                                         callback = function()
                                             self.two_way_shelf_delete_sync = not self.two_way_shelf_delete_sync
                                             self:saveSetting("two_way_shelf_delete_sync", self.two_way_shelf_delete_sync)
@@ -520,35 +484,6 @@ function Grimmlink:addToMainMenu(menu_items)
                                                     self:saveSetting("refresh_bookinfo_batch_size", normalized)
                                                 end
                                             )
-                                        end,
-                                    },
-                                },
-                            },
-                            {
-                                text = _("Shelf ID Tools"),
-                                sub_item_table = {
-                                    {
-                                        text = _("Add Shelf by ID"),
-                                        callback = function()
-                                            self:promptAndValidateShelfId(true)
-                                        end,
-                                    },
-                                    {
-                                        text = _("Validate Shelf ID"),
-                                        callback = function()
-                                            self:promptAndValidateShelfId(false)
-                                        end,
-                                    },
-                                    {
-                                        text = _("Set Legacy Shelf ID"),
-                                        callback = function()
-                                            self:showNumberInput(_("Shelf ID"), self.shelf_id or 0, _("Enter shelf id"), function(value)
-                                                self:saveSetting("shelf_id", value)
-                                                self:saveSetting("shelf_name", "")
-                                                self:saveSetting("shelf_type", "regular")
-                                                self:saveSetting("selected_regular_shelf_id", value)
-                                                self:saveSetting("selected_regular_shelf_name", "")
-                                            end)
                                         end,
                                     },
                                 },
@@ -800,6 +735,67 @@ function Grimmlink:addToMainMenu(menu_items)
         },
     }
 
+    local function byId(items)
+        local t={}
+        for _,item in ipairs(items) do if item.id then t[item.id]=item end end
+        return t
+    end
+    local base=byId(menu_items.grimmlink.sub_item_table)
+    local groups=base.advanced_setting.sub_item_table
+    local backup,shelf,device,tracking,metadata,updates,maintenance,tab= (table.unpack or unpack)(groups)
+    local function append(group,item) table.insert(group.sub_item_table,item) end
+    local connection=base.connection.sub_item_table
+    local extra={text=_("Advanced Settings"),sub_item_table={
+        base.enable_grimmlink,device,connection[1],connection[2],connection[3],connection[5],connection[6],
+        {text=_("Revoke Device"),enabled_func=function() return self:activePair()~=nil end,
+            callback=function() self:disconnectReader() end},
+    }}
+    base.connection.sub_item_table={
+        {text=_("Pair Device"),callback=function() self:showPairDevice() end},
+        {text=_("KOSync Login"),callback=function() self:showSimpleConnect() end},
+        {text_func=function() return T(_("Connection Mode: %1"),self.connection_mode or "auto") end,
+            callback=function() self:selectConnectionMode() end},
+        {text=_("Remote URL"),callback=function() self:configurePairedRemote() end},
+        connection[7],extra,connection[8],
+    }
+    backup.text=_("Backup & Updates")
+    append(backup,updates)
+    shelf.text=_("Shelf Sync")
+    metadata.text=_("Metadata")
+    tracking.text=_("Progress & Tracking")
+    local function ready() return self:isOnline() and not self:_isShelfSyncRunning() end
+    local mine={id="my_shelves", text_func=function()
+        return T(_("My Shelves (%1)"),#self:getShelfSelections())
+    end,callback=function() self:showMyShelves() end}
+    table.insert(shelf.sub_item_table,1,mine)
+    append(shelf,{text=_("Force Full Sync"),enabled_func=ready,
+        callback=function() self:syncShelfNow(false,{force_full=true}) end})
+    maintenance.text=_("Advanced Tools")
+    append(maintenance,base.force_metadata_reupload)
+    local trouble={text=_("Troubleshooting"),sub_item_table={maintenance,base.status_about,tab,
+        {text=_("Validate Shelf ID"),callback=function() self:promptAndValidateShelfId(false) end}}}
+    local settings={id="settings",text=_("Settings"),
+        sub_item_table={base.connection,shelf,tracking,metadata,backup,trouble}}
+    self._settings_menu=settings
+    if self:activePair() then
+        append(shelf,{text=_("Book Updates"),callback=function() self:showBookUpdates() end})
+        append(shelf,{text=_("Library Repair & Storage"),callback=function() self:inspectLibrary() end})
+        base.sync_center.text_func=function()
+            local status=self.api and self.api.route_result
+            if not status then return _("Sync Center") end
+            return _("Sync Center").." · "..(status.source=="local" and _("LAN") or _("Remote")).." · "..status.ms.." ms"
+        end
+    end
+    base.sync_shelf_now.text=_("Sync Shelves")
+    if self:activePair() then
+        base.sync_shelf_now.text_func=function()
+            if (self._edition_count or 0)>0 then return T(_("Review %1 book updates"),self._edition_count) end
+            return _("Sync Shelves")
+        end
+    end
+    base.sync_shelf_now.enabled_func=ready
+    local preview={id="preview_changes",text=_("Preview Changes"),enabled_func=ready,
+        callback=function() self:previewShelf() end}
     local in_reader_book = self.menu_actions
         and type(self.menu_actions.isReaderBookContext) == "function"
         and self.menu_actions:isReaderBookContext(self)
@@ -901,7 +897,45 @@ function Grimmlink:addToMainMenu(menu_items)
                 },
             })
         end
+        local reader=byId(sub_items)
+        local status=reader.status_menu
+        status.text=_("Reading Status")
+        local actions=status.sub_item_table[2].sub_item_table
+        status.sub_item_table={actions[1],actions[2],status.sub_item_table[1]}
+        local notes={id="notes",text=_("Notes & Bookmarks"),
+            sub_item_table={reader.pull_web_bookmarks,reader.advanced_sync}}
+        local history={id="progress_history",text=_("Progress History"),callback=function() self:showProgressHistory() end}
+        menu_items.grimmlink.sub_item_table={reader.sync_reading_progress,history,status,notes,
+            base.continue_reading,base.sync_center}
+    else
+        menu_items.grimmlink.sub_item_table={base.sync_shelf_now,preview,base.continue_reading,base.sync_pending_now,mine,base.sync_center,settings}
     end
+end
+
+-- The Sync Center is also available outside the native Tools menu.
+function Grimmlink:showGrimmLinkSettings()
+    self:addToMainMenu({})
+    local function open(group,parent)
+        local widget
+        local rows={}
+        local function button(text,fn)
+            return {text=text,callback=function() UIManager:close(widget) if fn then fn() end end}
+        end
+        for _,item in ipairs(group.sub_item_table) do
+            local label=item.text_func and item.text_func() or item.text
+            if item.checked_func then label=(item.checked_func() and "[x] " or "[ ] ")..label end
+            local b=button(label,function()
+                if item.sub_item_table then open(item,function() open(group,parent) end)
+                elseif item.callback then item.callback() end
+            end)
+            if item.enabled_func then b.enabled=item.enabled_func() end
+            rows[#rows+1]={b}
+        end
+        rows[#rows+1]={button(_("Back"),parent),button(_("Close"))}
+        widget=ButtonDialog:new{title=group.text,buttons=rows}
+        UIManager:show(widget)
+    end
+    open(self._settings_menu,function() self:showSyncCenter() end)
 end
 
 -- ---------------------------------------------------------------------------

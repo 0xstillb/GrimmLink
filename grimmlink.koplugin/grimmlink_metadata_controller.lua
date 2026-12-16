@@ -1666,7 +1666,7 @@ function Grimmlink:processMetadataPullResponse(context, pull, code, silent, item
     return result
 end
 
-function Grimmlink:pullRemoteMetadataForContext(context, silent, limit, item_type)
+function Grimmlink:pullRemoteMetadataForContext(context, silent, limit, item_type, request_api)
     local result = newMetadataPullResult()
 
     if not self.db or not self.metadata_sync_enabled then
@@ -1705,8 +1705,8 @@ function Grimmlink:pullRemoteMetadataForContext(context, silent, limit, item_typ
 
     local pull_since = self:getMetadataCursor(context.file_hash, context.book_id, context.book_file_id, item_type)
     local call_ok, ok_pull, response, code = pcall(
-        self.api.pullMetadata,
-        self.api,
+        (request_api or self.api).pullMetadata,
+        request_api or self.api,
         context.book_id,
         context.file_hash,
         context.book_file_id,
@@ -2260,7 +2260,7 @@ function Grimmlink:handleMetadataRowRetry(row, reason)
     return true
 end
 
-function Grimmlink:syncPendingMetadata(silent, limit)
+function Grimmlink:syncPendingMetadata(silent, limit, manual, request_api)
     local synced = 0
     local failed = 0
 
@@ -2285,7 +2285,13 @@ function Grimmlink:syncPendingMetadata(silent, limit)
         local context = self:resolveMetadataPullContext()
         if context and (context.file_hash or context.book_id or context.book_file_id)
             and self:isTrackingEnabledForContext(context) then
-            local pull_result = self:startRemoteMetadataPullAsync(context, limit or 100, nil, true)
+            local pull_result
+            if request_api then
+                if self._metadata_pull_running then return synced, failed end
+                pull_result = self:pullRemoteMetadataForContext(context, true, limit, nil, request_api)
+            else
+                pull_result = self:startRemoteMetadataPullAsync(context, limit or 100, nil, true)
+            end
             if pull_result and pull_result.failed and pull_result.failed > 0 then
                 failed = failed + pull_result.failed
             end
@@ -2395,8 +2401,17 @@ function Grimmlink:syncPendingMetadata(silent, limit)
                 limit or 100
             )
 
-            local ok_submit, response, code = self.api:submitMetadataBatch(payload)
-            if not ok_submit or type(response) ~= "table" then
+            if self.api.device_token then
+                for _, row in ipairs(group.rows) do
+                    payload.localRowId = math.max(payload.localRowId or 0, tonumber(row.id) or 0)
+                end
+            end
+            local ok_submit, response, code = (request_api or self.api):submitMetadataBatch(payload)
+            if code==202 and type(response)=="table" and response.status=="queued" then
+                self._adapter_accepted=(self._adapter_accepted or 0)+#group.rows
+                -- Keep local rows without spending the retry budget while the Adapter owns delivery.
+                if not silent then self:showMessage(_("Metadata queued on Adapter"),2) end
+            elseif not ok_submit or type(response) ~= "table" then
                 for _, row in ipairs(group.rows) do
                     self:handleMetadataRowRetry(row, safeToString(response or code or "network_error"))
                     failed = failed + 1

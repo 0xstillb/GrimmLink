@@ -177,7 +177,7 @@ local function newDb()
         return true
     end
 
-    function db:upsertPendingProgress(file_hash, payload_json)
+    function db:upsertPendingProgress(file_hash, payload_json, paused)
         local existing
         for _, item in ipairs(self.pending_progress) do
             if item.file_hash == file_hash and item.kind == "native" then
@@ -186,6 +186,7 @@ local function newDb()
             end
         end
         if existing then
+            existing.paused = existing.paused or paused
             existing.payload_json = payload_json
             existing.retry_count = 0
             existing.last_retry_at = nil
@@ -195,6 +196,7 @@ local function newDb()
             id = #self.pending_progress + 1,
             file_hash = file_hash,
             kind = "native",
+            paused = paused,
             payload_json = payload_json,
             retry_count = 0,
             last_retry_at = nil,
@@ -203,11 +205,30 @@ local function newDb()
     end
 
     function db:getPendingProgress(_limit)
-        return self.pending_progress
+        local rows = {}
+        for _, item in ipairs(self.pending_progress) do
+            if not item.paused then rows[#rows+1] = item end
+        end
+        return rows
     end
 
-    function db:getPendingProgressCount()
-        return #self.pending_progress
+    function db:getPendingProgressCount(paused)
+        local count = #self:getPendingProgress()
+        return paused and #self.pending_progress - count or count
+    end
+
+    function db:isProgressPaused(hash)
+        for _, item in ipairs(self.pending_progress) do
+            if item.file_hash == hash then return item.paused == true end
+        end
+        return false
+    end
+
+    function db:deletePendingProgressByHash(hash)
+        for i, item in ipairs(self.pending_progress) do
+            if item.file_hash == hash then table.remove(self.pending_progress, i) return true end
+        end
+        return true
     end
 
     function db:deletePendingProgress(id)
@@ -1359,6 +1380,67 @@ describe("GrimmLink helper methods", function()
             assert.is_false(plugin:jumpToPage(page))
         end
         assert.are.equal(0, attempts)
+    end)
+
+    it("pauses conflicts across replay and close without blocking another book", function()
+        local plugin = newPlugin()
+        local total = 0
+        plugin.api.updateProgress = function(_, payload)
+            total = total + 1
+            if payload.bookHash == "paused" then return false, {conflictDetected=true}, 200 end
+            return true, {}, 200
+        end
+        local snapshot = { bookHash="paused", fileFormat="PDF", currentPage=4, timestamp=100 }
+        plugin:queueProgressSnapshot(snapshot, snapshot)
+        plugin:queueProgressSnapshot({bookHash="normal"}, {bookHash="normal", fileFormat="PDF", currentPage=5})
+        local synced, failed, paused = plugin:syncPendingProgress(true)
+        assert.are.same({1,0,1}, {synced,failed,paused})
+        plugin:queueProgressSnapshot(snapshot, snapshot)
+        assert.is_false(plugin:pushProgressSnapshot(snapshot, "close", true))
+        for _round=1,3 do plugin:syncPendingProgress(true) end
+        assert.are.equal(2, total)
+        assert.is_true(plugin:isProgressPaused("paused"))
+        assert.are.equal(0, plugin.db:getPendingProgressCount())
+        assert.are.equal(1, plugin.db:getPendingProgressCount(true))
+    end)
+
+    it("defers a conflict until a successful remote jump or a confirmed guarded local write", function()
+        local plugin = newPlugin()
+        local s = {file_hash="review", file_path="/books/demo.epub"}
+        plugin.current_session = s
+        local local_pos = plugin:getCurrentProgressSnapshot(s.file_hash, s.file_path)
+        local remote = {fileFormat="EPUB", location="/9", timestamp=110, revision=string.rep("a",64), bookUpdatedAt=110}
+        plugin.api.updateProgress = function() return false, {status="conflict"}, 200 end
+        assert.is_false(plugin:pushProgressSnapshot(local_pos,"manual",true))
+        assert.is_true(plugin:isProgressPaused("review"))
+        local dialog = plugin:showProgressConflictDialog("review", local_pos, remote)
+        dialog.buttons[1][3].callback()
+        assert.is_true(plugin:isProgressPaused("review"))
+        plugin.applyRemoteProgress = function() return false end
+        plugin:showProgressConflictDialog("review",local_pos,remote).buttons[1][2].callback()
+        assert.is_true(plugin:isProgressPaused("review"))
+        local puts, pulls = 0, 0
+        plugin.runAdapterRequest = function(self, work, callback) callback(work(self.api)) end
+        plugin.manualPullProgress = function() pulls = pulls + 1 end
+        plugin.api.updateProgress = function(_, payload)
+            puts = puts + 1
+            assert.are.equal(remote.revision,payload.expectedRevision)
+            assert.are.equal(110,payload.expectedUpdatedAt)
+            if puts == 1 then return false, {status="conflict"}, 200 end
+            return true, {}, 200
+        end
+        plugin:showProgressConflictDialog("review",local_pos,remote).buttons[1][1].callback()
+        assert.are.equal(0,puts)
+        UIManager:getLastShown().buttons[1][1].callback()
+        assert.are.equal(1,pulls)
+        assert.is_true(plugin:isProgressPaused("review"))
+        plugin:sendReviewedProgress(s,local_pos,remote)
+        assert.are.equal(2,puts)
+        assert.is_false(plugin:isProgressPaused("review"))
+        plugin:pauseProgress("review",local_pos)
+        plugin.applyRemoteProgress = function() return true end
+        plugin:showProgressConflictDialog("review",local_pos,remote).buttons[1][2].callback()
+        assert.is_false(plugin:isProgressPaused("review"))
     end)
 
     it("queues native progress while offline and replays it later", function()
@@ -3462,6 +3544,97 @@ describe("GrimmLink helper methods", function()
         assert.are.equal(plugin.remote_url, plugin.api.fallback_url)
     end)
 
+    it("pairs by address and PIN, restores access and never forwards the grant to an unapproved route",function()
+        local plugin=newPlugin()
+        plugin.api.init=function(api,url) api.server_url=url end
+        plugin.api._apiPath=function(_,path) return path end
+        plugin.runAdapterRequest=function(self,fn,cb) return cb(fn(self.api)) end
+        plugin.api._performRequest=function(_,url,method,path,payload,headers,timeout,anonymous)
+            assert.are.equal("http://192.168.1.8:8085",url)
+            assert.are.equal("/device/pair",path)
+            assert.are.equal("001234",payload.code)
+            assert.is_true(anonymous)
+            return {success=true,code=200,response={deviceToken="glr_example",deviceId="test",userId=17}}
+        end
+        plugin:pairReader("192.168.1.8","001 234")
+        assert.is_true(plugin:isConnectionConfigured())
+        assert.are.equal("",plugin.password)
+        assert.are.equal("glr_example",plugin.api.session_token)
+        local grant=plugin.db:getPluginSetting("reader_grant")
+        local other=newPlugin({server_url=plugin.server_url,username=plugin.username,password="",reader_grant=grant,
+            remote_url="http://unknown:8085"})
+        other.api.init=plugin.api.init
+        other:refreshApiClient(true)
+        assert.are.equal("glr_example",other.api.session_token)
+        assert.is_nil(other.api.fallback_url)
+        other.connection_mode="remote"
+        other:refreshApiClient(true)
+        assert.is_nil(other.api.session_token)
+        other.connection_mode="local"
+        other:refreshApiClient(true)
+        assert.is_nil(other.api.fallback_url)
+        assert.are.equal("glr_example",other.api.session_token)
+        local diagnostics=other:buildDiagnosticsSettingsSnapshot()
+        assert.is_nil(diagnostics.reader_grant)
+    end)
+
+    it("does not query capabilities or Magic Shelf when checking a paired adapter",function()
+        local plugin=newPlugin({password="",reader_grant={url="http://example.com",account="reader",token="glr_pin"}})
+        plugin.api.init=function(api,url) api.server_url=url end
+        plugin.api.getCapabilities=function() error("extra probe") end
+        plugin.api.checkConnection=function(api)
+            assert.are.equal("glr_pin",api.session_token)
+            return true,{version="0.8.0",features={},upstream={state="offline"},uploads={pending=2}},200,
+                {connection_stage="direct",request_elapsed_ms=12}
+        end
+        plugin.runAdapterRequest=function(self,work,cb) return cb(work(self.api)) end
+        assert.is_true(plugin:testConnection(true))
+        assert.are.equal("offline",plugin._direct_status.upstream.state)
+        assert.are.equal(2,plugin._direct_status.uploads.pending)
+    end)
+
+    it("retries manually during cooldown and confirms identical PDF pages from the Book API",function()
+        local p=newPlugin({})
+        local item={bookHash="queued",fileFormat="PDF",currentPage=5,timestamp=101}
+        p:queueProgressSnapshot(item,item)
+        p.db.pending_progress[1].last_retry_at=os.time()
+        p.refreshApiClient=function() return true end
+        p.api.device_token="paired"
+        local calls=0
+        p.api.updateProgress=function()
+            calls=calls+1
+            return false,{status="conflict",conflictReason="position_changed"},200
+        end
+        p.api.getProgress=function()
+            return true,{bookHash="queued",fileFormat="PDF",currentPage=5,source="book-api",timestamp=202}
+        end
+        p:syncPendingProgress(true)
+        assert.are.equal(0,calls)
+        assert.are.equal(1,p:syncPendingProgress(true,nil,true))
+        assert.are.equal(0,p.db:getPendingProgressCount())
+    end)
+
+    it("keeps local progress and metadata without retries until delivery is confirmed",function()
+        local p=newPlugin({metadata_sync_enabled=true})
+        local item={bookHash="queued",fileFormat="PDF",currentPage=5,timestamp=101}
+        p:queueProgressSnapshot(item,item)
+        p.db.pending_metadata_items={{id=1,file_hash="queued",book_id=77,item_type="rating",dedupe_key="r",
+            payload_json=json.encode({rating=3}),retry_count=0}}
+        p.api.updateProgress=function() return false,{status="queued"},202 end
+        p.api.submitMetadataBatch=p.api.updateProgress
+        for i=1,3 do
+            local done,failed=p:syncPendingProgress(true)
+            assert.are.same({0,0},{done,failed})
+            done,failed=p:syncPendingMetadata(true)
+            assert.are.same({0,0},{done,failed})
+        end
+        assert.are.equal(0,p.db.pending_metadata_items[1].retry_count)
+        assert.are.equal(1,p.db:getPendingProgressCount())
+        p.api.updateProgress=function() return true,{},200 end
+        assert.are.equal(1,p:syncPendingProgress(true))
+        assert.are.equal(0,p.db:getPendingProgressCount())
+    end)
+
     it("manual connection test retries local and clears cooldown after success", function()
         local plugin = newPlugin({
             server_url = "http://192.168.1.116:8085",
@@ -4087,6 +4260,535 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.is_false(shelf_silent)
     end)
 
+    local function readingPlugin()
+        local plugin = newPlugin({refreshApiClient=function() return true end, shelf_sync_enabled=true,
+            sync_regular_shelf_enabled=true, selected_regular_shelf_id=3, selected_regular_shelf_name="Books"})
+        plugin.runAdapterRequest=function(self,work,cb) return cb(work(self.api)) end
+        plugin.api.getContinueReading=function()
+            return true,{items={{bookId=1,bookFileId=4,fileFormat="EPUB",title="Novel",percentage=0,lastRead=100}}}
+        end
+        plugin.api.resolveDownloadHash=function() return "digest" end
+        plugin.api.getCapabilities=function() return {regularShelfMembershipWrite=true} end
+        plugin.api.downloadBookToFile=function() error("unexpected download") end
+        return plugin
+    end
+
+    it("opens a verified local copy from Continue Reading, including offline after restart", function()
+        local plugin = readingPlugin()
+        local path = "test/main_helpers_spec.lua"
+        plugin.db.getShelfMappingsForBook=function() return {{local_path=path}} end
+        plugin.calculateBookHash=function() return "digest" end
+        local menu = {}
+        plugin:addToMainMenu(menu)
+        findMenuItem(menu.grimmlink.sub_item_table,"Continue Reading").callback()
+        local list = UIManager:getLastShown()
+        assert.matches("0%% · Novel",list.buttons[1][1].text)
+        list.buttons[1][1].callback()
+        local opened
+        plugin.ui.switchDocument=function(_,name) opened=name end
+        UIManager:getLastShown().buttons[1][1].callback()
+        assert.are.equal(path,opened)
+        assert.are.equal("digest",plugin.db:getBookByFilePath(path).file_hash)
+        local second = newPlugin({db=plugin.db,isOnline=function() return false end})
+        second.runAdapterRequest=function() error("unexpected network") end
+        second.calculateBookHash=plugin.calculateBookHash
+        second.ui.switchDocument=plugin.ui.switchDocument
+        opened=nil
+        second:showContinueReading()
+        assert.matches("Offline",UIManager:getLastShown().title)
+        UIManager:getLastShown().buttons[1][1].callback()
+        UIManager:getLastShown().buttons[1][1].callback()
+        assert.are.equal(path,opened)
+        second.username="other"
+        second:showContinueReading()
+        assert.matches("No saved list",UIManager:getLastShown().title)
+    end)
+
+    it("never opens a replaced file or applies a delayed list across accounts", function()
+        local plugin = readingPlugin()
+        plugin.db.getLatestBookPathByBookId=function() return "test/main_helpers_spec.lua" end
+        plugin.calculateBookHash=function() return "digest" end
+        plugin.openReadingFile=function() error("wrong copy") end
+        plugin:showContinueReading()
+        UIManager:getLastShown().buttons[1][1].callback()
+        plugin.calculateBookHash=function() return "replacement" end
+        UIManager:getLastShown().buttons[1][1].callback()
+        local message = UIManager:getLastShown()
+        assert.matches("file changed",message.text)
+        local callback
+        plugin.runAdapterRequest=function(_,work,cb) callback=cb end
+        plugin:showContinueReading()
+        plugin.username="other"
+        callback(true,{items={}})
+        assert.are.equal(message,UIManager:getLastShown())
+    end)
+
+    it("uses the selected shelf with separate consent for membership and download", function()
+        local plugin = readingPlugin()
+        local reads, writes, syncs = 0, 0, 0
+        plugin.api.getShelfBooks=function(_,id,kind)
+            assert.are.equal(3,id)
+            assert.are.equal("regular",kind)
+            reads=reads+1
+            return true,writes==0 and {} or {{bookId=1,bookFileId=4,title="Novel"}}
+        end
+        plugin.api.addReadingBookToShelf=function(_,sid,bid)
+            assert.are.equal(3,sid)
+            assert.are.equal(1,bid)
+            writes=writes+1
+            return true,nil,200
+        end
+        plugin.shelf_sync={
+            prepareSyncPlan=function(_,opts)
+                assert.is_true(opts.preview)
+                return {cleanup={download_dir="/books"},result={errors={}}}
+            end,
+            describePreview=function()
+                return {downloads={{book_id=1,title="Novel"}},updates={},removals={},pending={},kb=1,unknown=0}
+            end,
+        }
+        plugin.syncShelfNow=function(_,silent,opts)
+            assert.is_true(opts.reviewed)
+            syncs=syncs+1
+        end
+        local function check()
+            plugin:showContinueReading()
+            UIManager:getLastShown().buttons[1][1].callback()
+            local detail=UIManager:getLastShown()
+            assert.are.equal("Check Shelf Sync",detail.buttons[1][1].text)
+            detail.buttons[1][1].callback()
+        end
+        check()
+        assert.are.equal(0,writes)
+        UIManager:getLastShown().buttons[1][2].callback()
+        assert.are.equal(0,writes)
+        check()
+        local offer=UIManager:getLastShown()
+        assert.are.equal("Add to Shelf",offer.buttons[1][1].text)
+        offer.buttons[1][1].callback()
+        assert.are.equal(1,writes)
+        assert.are.equal(0,syncs)
+        assert.matches("Preview",UIManager:getLastShown().title)
+        UIManager:getLastShown().buttons[2][2].callback()
+        check()
+        assert.are.equal(1,writes)
+        assert.are.equal(0,syncs)
+        UIManager:getLastShown().buttons[2][1].callback()
+        assert.are.equal(1,syncs)
+        assert.are.equal(5,reads)
+    end)
+
+    it("does not add a pending removal or follow a changed shelf selection", function()
+        local plugin=readingPlugin()
+        plugin.api.getShelfBooks=function() return true,{} end
+        plugin.api.addReadingBookToShelf=function() error("unexpected write") end
+        local function check()
+            plugin:showContinueReading()
+            UIManager:getLastShown().buttons[1][1].callback()
+            UIManager:getLastShown().buttons[1][1].callback()
+        end
+        check()
+        plugin.selected_regular_shelf_id=4
+        UIManager:getLastShown().buttons[1][1].callback()
+        plugin.db.getPendingShelfRemovals=function() return {{book_id=1}} end
+        check()
+        assert.matches("pending removal",UIManager:getLastShown().text)
+    end)
+
+    it("retains a saved list on temporary failure but clears it on access denial", function()
+        local plugin=readingPlugin()
+        plugin:showContinueReading()
+        plugin.api.getContinueReading=function() return false,nil,502 end
+        plugin:showContinueReading()
+        assert.matches("Saved list",UIManager:getLastShown().title)
+        plugin.api.getContinueReading=function() return false,nil,403 end
+        plugin:showContinueReading()
+        assert.matches("access denied",UIManager:getLastShown().text)
+        plugin.isOnline=function() return false end
+        plugin:showContinueReading()
+        assert.matches("No saved list",UIManager:getLastShown().title)
+    end)
+
+    it("opens Sync Center locally and runs pending work before shelf sync", function()
+        local calls = {}
+        local plugin = newPlugin({
+            shelf_sync_enabled=true, requireReady=function() return true end,
+            syncPendingNow=function() calls[#calls+1]="queue" return {progress_paused=1} end,
+            syncShelfNow=function() calls[#calls+1]="shelf" end,
+        })
+        plugin:rememberQueueResult({progress_synced=2})
+        plugin:rememberShelfResult({synced=3, errors={"issue"}})
+        local menu = {}
+        plugin:addToMainMenu(menu)
+        findMenuItem(menu.grimmlink.sub_item_table, "Sync Center").callback()
+        local center = UIManager:getLastShown()
+        assert.matches("2 synced", center.title)
+        assert.matches("3 downloaded", center.title)
+        assert.same({}, calls)
+        center.buttons[1][1].callback()
+        assert.same({"queue", "shelf"}, calls)
+    end)
+
+    it("shows a busy dialog before dispatch, ignores a second tap and waits for receipts before shelves", function()
+        local pending, requests, shelves = {}, {}, 0
+        local plugin = newPlugin({
+            shelf_sync_enabled=true, pending_sync=require("grimmlink_pending_sync").new(),
+            canRunAdapterTask=function() return true end,
+            refreshApiClient=function() return true end,
+            runAfterUiSettles=function(_, work) pending[#pending+1]=work end,
+            runAdapterRequest=function(_, work, cb) requests[#requests+1]={work=work,cb=cb} end,
+            syncShelfNow=function() shelves=shelves+1 end,
+        })
+        plugin.api.updateProgress=function(api)
+            local ok,code,result=api:request("GET","/receipt")
+            return ok,result,code
+        end
+        local item={bookHash="queued",fileFormat="PDF",currentPage=5,timestamp=101}
+        plugin:queueProgressSnapshot(item,item)
+        local press=plugin:showSyncCenter().buttons[1][1].callback
+        press()
+        press()
+        assert.matches("Checking pending",UIManager:getLastShown().title)
+        assert.are.equal(1,#pending)
+        table.remove(pending,1)()
+        assert.matches("Reading positions",UIManager:getLastShown().title)
+        table.remove(pending,1)()
+        assert.are.equal(1,#requests)
+        assert.are.equal(0,shelves)
+        local req=requests[1]
+        req.cb(req.work({request=function(_,method,path)
+            assert.are.equal("GET",method)
+            assert.are.equal("/receipt",path)
+            return true,202,{status="queued"}
+        end}))
+        assert.are.equal(1,plugin.db:getPendingProgressCount())
+        assert.are.equal(1,shelves)
+        assert.is_nil(plugin._pending_job)
+    end)
+
+    it("stops Sync All after an in-flight request and does not launch the next request or shelf",function()
+        local respond, sent, shelves=nil,0,0
+        local plugin=newPlugin({
+            canRunAdapterTask=function() return true end,
+            runAdapterRequest=function(_,_,cb) sent=sent+1; respond=cb end,
+            syncPendingNow=function(_,_,opts)
+                opts.job.api:request("GET","/first")
+                opts.job.api:request("GET","/second")
+                return {}
+            end,
+            syncShelfNow=function() shelves=shelves+1 end,
+        })
+        plugin:startPendingSync({include_shelves=true})
+        UIManager:getLastShown().buttons[1][1].callback()
+        respond(true,{},200)
+        assert.are.equal(1,sent)
+        assert.are.equal(0,shelves)
+        assert.is_nil(plugin._pending_job)
+    end)
+
+    it("keeps the last 25 distinct consecutive positions and saves the current point before restoring", function()
+        local plugin = newPlugin({isOnline=function() return false end})
+        plugin.current_session = {file_hash="novel", file_path="/books/demo.epub"}
+        for i=1,26 do
+            plugin:saveReadingPoint("novel",{location="/body/"..i,currentPage=i,fileFormat="EPUB",timestamp=100+i})
+        end
+        plugin:saveReadingPoint("novel",{location="/body/26",currentPage=26,fileFormat="EPUB"})
+        assert.is_false(plugin:saveReadingPoint("novel",{currentPage=27,fileFormat="EPUB"}))
+        local history = plugin:showProgressHistory()
+        assert.matches("1/7",history.title)
+        assert.matches("Page 26",history.buttons[1][1].text)
+        local applied
+        plugin.applyRemoteProgress=function(_,point)
+            applied=point
+            assert.matches("Page 4",plugin:showProgressHistory().buttons[1][1].text)
+            return true
+        end
+        history.buttons[1][1].callback()
+        assert.is_nil(applied)
+        UIManager:getLastShown().buttons[1][1].callback()
+        assert.are.equal("/body/26",applied.location)
+        assert.matches("Page 26",plugin:showProgressHistory().buttons[1][1].text)
+        plugin.username="another"
+        assert.matches("No saved positions",plugin:showProgressHistory().title)
+    end)
+
+    it("ignores delayed history responses and restores after changing the document", function()
+        local plugin = newPlugin({refreshApiClient=function() return true end})
+        plugin.current_session = {file_hash="novel",file_path="/books/demo.epub"}
+        local cb
+        plugin.runAdapterRequest=function(_,work,callback) cb=callback end
+        plugin.applyRemoteProgress=function() error("unexpected restore") end
+        plugin:showProgressHistory().buttons[1][1].callback()
+        local session = plugin.current_session
+        plugin.current_session = nil
+        local last = UIManager:getLastShown()
+        cb(true,{{location="/a",fileFormat="EPUB"}})
+        assert.are.equal(last,UIManager:getLastShown())
+        plugin.current_session = session
+        plugin:showProgressHistory().buttons[1][1].callback()
+        cb(true,{{location="/a",fileFormat="EPUB"}})
+        local remote = UIManager:getLastShown()
+        assert.matches("Adapter history",remote.title)
+        remote.buttons[1][1].callback()
+        plugin.ui.document.file = "/books/next.epub"
+        UIManager:getLastShown().buttons[1][1].callback()
+    end)
+
+    local function collectionPlugin()
+        local p=newPlugin({shelf_sync_enabled=true,requireReady=function() return true end,
+            refreshApiClient=function() return true end,runAdapterRequest=function(self,work,cb) cb(work(self.api)) end})
+        p.api.getCapabilities=function() return {shelfDeltaV1=true,magicShelfSync=true,regularShelfMembershipWrite=true} end
+        p.api.getShelves=function(_,kind) return true,{{type=kind,id=9,name=kind}} end
+        p.api.getShelfChanges=function(_,id,kind,base)
+            if kind=="magic" and p.pause then return false,"Gone",404 end
+            p.lastBase=base
+            local books=p.empty and {} or {{bookId=1,bookFileId=10,title="One"}}
+            return true,{total=#books,books=books,revision=p.empty and "new" or "old"}
+        end
+        p.db.getAllShelfSyncEntries=function() return p.tracked or {} end
+        p.db.getPendingShelfRemovals=function() return {} end
+        p.db.removeShelfMappingOnly=function() p.unlinked=true end
+        p.shelf_sync={
+            prepareSyncPlan=function(_,opts)
+                p.planned=opts
+                return {cleanup={download_dir="/books"},result={errors={},failed=0},download_queue={}}
+            end,
+            describePreview=function() return {downloads={},updates={},kb=0,unknown=0} end,
+            deleteLocalBook=function() p.deleted=true return true end,
+            resolveDownloadDir=function() return "/books" end,
+        }
+        p._showSyncCompletionSummary=function(_,result) p.result=result end
+        p._broadcastSyncResult=function() end
+        return p
+    end
+
+    it("saves multiple shelf types without starting a download, and isolates selections by account",function()
+        local p=collectionPlugin()
+        p:showMyShelves()
+        UIManager:getLastShown().buttons[2][1].callback()
+        UIManager:getLastShown().buttons[3][3].callback()
+        assert.matches("1 unique books",UIManager:getLastShown().title)
+        assert.are.equal(1,#p:getShelfSelections())
+        UIManager:getLastShown().buttons[3][2].callback()
+        assert.are.equal(2,#p:getShelfSelections())
+        assert.is_nil(p.planned)
+        assert.is_true(p:getSelectedShelfIdsByType().magic["9"])
+        p.username="other"
+        assert.are.equal(0,#p:getShelfSelections())
+        p.username="reader"
+        p:saveShelves({})
+        assert.is_nil(p:getActiveShelfSelection())
+    end)
+
+    it("runs one plan, commits revisions only on success and allows a forced full read",function()
+        local p=collectionPlugin()
+        p:saveShelves({{id=9,type="regular"},{id=9,type="magic"}})
+        p:syncShelfNow(false)
+        assert.are.equal(1,#p.planned.preloaded_remote_books)
+        assert.are.equal(2,#p.planned.collection.memberships["1"])
+        assert.is_false(p.planned.remote_delete_sync)
+        assert.are.equal(1,p.result.duplicates)
+        p:syncShelfNow(false)
+        assert.are.equal("old",p.lastBase.revision)
+        p:syncShelfNow(false,{force_full=true})
+        assert.is_nil(p.lastBase)
+    end)
+
+    it("checks the compact paired index before scanning mappings and bypasses it on demand",function()
+        local p=collectionPlugin()
+        p.two_way_shelf_delete_sync=false
+        p.api.reader_route={id="reader"}
+        p:saveShelves({{id=9,type="regular"},{id=9,type="magic"}})
+        p:syncShelfNow(false)
+        local n=0
+        p.api._apiPath=function(_,path) return path end
+        p.api.request=function(_,method,path,rows)
+            n=n+1
+            assert.are.equal("/device/inventory",path)
+            assert.are.equal("old",rows[1].revision)
+            assert.are.equal("magic",rows[2].kind)
+            return true,200,{unchanged=n==1,cachedAt=100}
+        end
+        local result
+        p.planned=nil
+        p:syncShelfNow(false,{on_complete=function(r) result=r end})
+        assert.is_nil(p.planned)
+        assert.is_true(result.snapshot_unchanged)
+        assert.are.equal(1,n)
+        p:syncShelfNow(false)
+        assert.is_table(p.planned)
+        p:syncShelfNow(false,{force_full=true})
+        assert.are.equal(2,n)
+        assert.is_nil(p.lastBase)
+    end)
+
+    it("defers changed editions for review on silent sync",function()
+        local p=collectionPlugin()
+        p.two_way_shelf_delete_sync=false
+        p.api.reader_route={id="reader"}
+        p:saveShelves({{id=9,type="regular"}})
+        p:syncShelfNow(false)
+        p.tracked={{book_id=1,shelf_type="regular",shelf_id=9,local_path="/one.epub",downloaded_by_grimmlink=1}}
+        p.planned=nil
+        p.api.getShelfChanges=function()
+            return true,{total=1,books={{bookId=1,bookFileId=12,title="One"}},revision="updated"}
+        end
+        p:syncShelfNow(true,{force_full=true})
+        assert.is_nil(p.planned)
+        assert.is_nil(p.deleted)
+        assert.are.equal("old",p.db:getPluginSetting(p:shelfRoot().."regular/9").revision)
+    end)
+
+    it("keeps the old revision when a later download fails or is cancelled",function()
+        local p=collectionPlugin()
+        p:syncShelfNow(false)
+        p.empty=true
+        local original=p.shelf_sync.prepareSyncPlan
+        p.shelf_sync.prepareSyncPlan=function(_,opts)
+            return {cleanup={download_dir="/books"},result={errors={"HTTP 502"},failed=1}}
+        end
+        p:syncShelfNow(false)
+        assert.are.equal("old",p.lastBase.revision)
+        p.shelf_sync.prepareSyncPlan=function()
+            return {cleanup={},result={cancelled=true,errors={}}}
+        end
+        p:syncShelfNow(false)
+        assert.are.equal("old",p.lastBase.revision)
+        p.shelf_sync.prepareSyncPlan=original
+        p:syncShelfNow(false)
+        assert.are.equal("old",p.lastBase.revision)
+    end)
+
+    it("unlinks a removed regular membership without deleting a Magic Shelf copy",function()
+        local p=collectionPlugin()
+        p:saveShelves({{id=9,type="regular"},{id=9,type="magic"}})
+        p:syncShelfNow(false)
+        p.tracked={{book_id=1,shelf_type="regular",shelf_id=9,local_path="/one.epub",downloaded_by_grimmlink=1}}
+        p.shelf_sync.managedFileStamp=function() return "one" end
+        p.db:savePluginSetting(p.planned.collection.stamp_prefix.."1",{stamp="one",file=10})
+        p.two_way_shelf_delete_sync=true
+        local read=p.api.getShelfChanges
+        p.api.getShelfChanges=function(api,id,kind,base)
+            p.empty=kind=="regular"
+            return read(api,id,kind,base)
+        end
+        p:syncShelfNow(false)
+        assert.is_true(p.unlinked)
+        assert.is_nil(p.deleted)
+        assert.are.equal("magic",p.planned.collection.memberships["1"][1].type)
+    end)
+
+    it("keeps a shared copy and freezes cleanup when a Magic Shelf is paused",function()
+        local p=collectionPlugin()
+        p:saveShelves({{id=9,type="regular"},{id=9,type="magic"}})
+        p.tracked={{book_id=2,shelf_type="regular",shelf_id=9,local_path="/shared.epub",downloaded_by_grimmlink=1}}
+        p.pause=true
+        p:syncShelfNow(false)
+        assert.is_nil(p.unlinked)
+        assert.is_nil(p.deleted)
+        assert.matches("Paused",p.result.errors[1])
+        p.pause=false
+        p:syncShelfNow(false)
+        assert.is_true(p.unlinked)
+        assert.is_nil(p.deleted)
+    end)
+
+    it("keeps a replaced file, and only deletes an unchanged managed file after review",function()
+        local p=collectionPlugin()
+        p:syncShelfNow(false)
+        p.tracked={{book_id=1,shelf_type="regular",shelf_id=9,local_path="/one.epub",downloaded_by_grimmlink=1}}
+        p.shelf_sync.managedFileStamp=function() return "one" end
+        local k=p.planned.collection.stamp_prefix.."1"
+        p.db:savePluginSetting(k,{stamp="old",file=10})
+        p.empty=true
+        p.two_way_shelf_delete_sync=true
+        p:previewShelf()
+        assert.is_nil(p.deleted)
+        UIManager:getLastShown().buttons[1][1].callback()
+        assert.matches("Unlink only",UIManager:getLastShown().title)
+        p.db:savePluginSetting(k,{stamp="one",file=10})
+        p:syncShelfNow(true)
+        assert.is_nil(p.deleted)
+        p:syncShelfNow(false)
+        assert.is_nil(p.deleted)
+        UIManager:getLastShown().buttons[2][1].callback()
+        assert.is_true(p.deleted)
+    end)
+
+    it("never removes files on preview cancellation or if membership returns after confirmation",function()
+        local p=collectionPlugin()
+        p:syncShelfNow(false)
+        p.tracked={{book_id=1,shelf_type="regular",shelf_id=9,local_path="/one.epub",downloaded_by_grimmlink=1}}
+        p.shelf_sync.managedFileStamp=function() return "one" end
+        p.db:savePluginSetting(p.planned.collection.stamp_prefix.."1",{stamp="one",file=10})
+        p.empty=true
+        p.two_way_shelf_delete_sync=true
+        p:previewShelf()
+        local box=UIManager:getLastShown()
+        box.buttons[2][2].callback()
+        assert.is_nil(p.deleted)
+        assert.is_nil(p.unlinked)
+        p:syncShelfNow(false)
+        local old=p.shelf_sync.prepareSyncPlan
+        p.shelf_sync.prepareSyncPlan=function(self,opts)
+            if not opts.preview then p.empty=false end
+            return old(self,opts)
+        end
+        UIManager:getLastShown().buttons[2][1].callback()
+        assert.is_nil(p.deleted)
+        assert.matches("Removals skipped",p.result.errors[1])
+    end)
+
+    it("requires another review when the shelf changes before confirmation", function()
+        local plugin = newPlugin({shelf_sync_enabled=true, sync_regular_shelf_enabled=true,
+            selected_regular_shelf_id=3, refreshApiClient=function() return true end,
+            requireReady=function() return true end})
+        local fetches, applied = 0, nil
+        plugin.api.getShelfBooks=function()
+            fetches=fetches+1
+            return true,{{bookId=1,bookFileId=math.min(2,fetches),title="One"}}
+        end
+        plugin.runAdapterRequest=function(self,work,callback) callback(work(self.api)) end
+        plugin.shelf_sync={
+            prepareSyncPlan=function(_,opts)
+                assert.is_true(opts.preview)
+                return {cleanup={download_dir="/books"},result={errors={}}}
+            end,
+            describePreview=function()
+                return {downloads={{book_id=1,title="One"}},updates={},kb=100,unknown=0,
+                    removals={{book_id=5,shelf_id=3,local_path="/shared.epub",file=false}},
+                    pending={{book_id=4,shelf_id=3,id=11}}}
+            end,
+        }
+        plugin.syncShelfNow=function(_,silent,opts) applied=opts end
+        plugin:previewShelf()
+        assert.is_nil(applied)
+        UIManager:getLastShown().buttons[2][1].callback()
+        assert.is_nil(applied)
+        assert.matches("Changes detected",UIManager:getLastShown().title)
+        UIManager:getLastShown().buttons[2][1].callback()
+        assert.is_true(applied.reviewed)
+        assert.is_truthy(applied.allow_pending({book_id=4,shelf_id=3,id=11}))
+        assert.is_falsy(applied.allow_pending({book_id=4,shelf_id=3,id=12}))
+        local shared = {book_id=5,shelf_id=3,local_path="/shared.epub"}
+        assert.is_true(applied.allow_cleanup(shared,false))
+        assert.is_false(applied.allow_cleanup(shared,true))
+        assert.is_false(applied.allow_cleanup({book_id=9,shelf_id=3},false))
+        assert.are.equal(2,applied._fetched_books[1].bookFileId)
+        assert.are.equal(3,fetches)
+    end)
+
+    it("aborts a restore if the current place cannot be saved", function()
+        local plugin = newPlugin()
+        plugin.current_session = {file_hash="novel",file_path="/books/demo.epub"}
+        plugin:saveReadingPoint("novel",{location="/body/8",fileFormat="EPUB"})
+        plugin.applyRemoteProgress=function() error("jumped without a recovery point") end
+        plugin.db.savePluginSetting=function() return false end
+        plugin:showProgressHistory().buttons[1][1].callback()
+        UIManager:getLastShown().buttons[1][1].callback()
+        assert.matches("Restore cancelled",UIManager:getLastShown().text)
+    end)
+
     it("registers dispatcher actions when the dispatcher is available", function()
         Dispatcher.registered_actions = {}
         local plugin = newPlugin()
@@ -4094,6 +4796,8 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         plugin:registerDispatcherActions()
 
         assert.are.equal("GrimmLink Sync Pending", Dispatcher.registered_actions.GrimmLinkSyncPending.title)
+        assert.are.equal("GrimmLink Sync Center", Dispatcher.registered_actions.GrimmLinkSyncCenter.title)
+        assert.are.equal("GrimmLink Continue Reading", Dispatcher.registered_actions.GrimmLinkContinueReading.title)
         assert.are.equal("GrimmLink Test Connection", Dispatcher.registered_actions.GrimmLinkTestConnection.title)
         assert.are.equal("GrimmLink Sync Shelf", Dispatcher.registered_actions.GrimmLinkSyncShelf.title)
     end)
@@ -4657,13 +5361,20 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         plugin:addToMainMenu(menu)
 
         local top = menu.grimmlink.sub_item_table
-        local status_menu = findMenuItem(top, "Status / About")
+        assert.are.equal(7,#top)
+        assert.is_not_nil(findMenuItem(top, "Sync Pending Now"))
+        local settings=findMenuItem(top,"Settings").sub_item_table
+        assert.are.equal(6,#settings)
+        local status_menu = findMenuItem(findMenuItem(settings,"Troubleshooting").sub_item_table, "Status / About")
         assert.is_not_nil(status_menu)
-        local connection_menu = findMenuItem(top, "Connection")
+        local connection_menu = findMenuItem(settings, "Connection")
         assert.is_not_nil(connection_menu)
-        local wizard_item = findMenuItem(connection_menu.sub_item_table, "First Run Setup Wizard")
+        assert.is_not_nil(findMenuItem(connection_menu.sub_item_table,"Pair Device"))
+        assert.is_not_nil(findMenuItem(connection_menu.sub_item_table,"KOSync Login"))
+        local extra=findMenuItem(connection_menu.sub_item_table,"Advanced Settings").sub_item_table
+        local wizard_item = findMenuItem(extra, "First Run Setup Wizard")
         assert.is_not_nil(wizard_item)
-        local setup_item = findMenuItem(connection_menu.sub_item_table, "Setup Connection")
+        local setup_item = findMenuItem(extra, "Setup Connection")
         assert.is_not_nil(setup_item)
         local local_nickname_item = findMenuItem(connection_menu.sub_item_table, "Home URL Nickname")
         assert.is_nil(local_nickname_item)
@@ -4673,29 +5384,29 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.is_not_nil(test_item)
         local test_diag_item = findMenuItem(connection_menu.sub_item_table, "Test Connection with Diagnostics")
         assert.is_not_nil(test_diag_item)
-        local password_item = findMenuItem(connection_menu.sub_item_table, "KOSync password")
+        local password_item = findMenuItem(extra, "KOSync password")
         assert.is_not_nil(password_item)
-        local advanced_menu = findMenuItem(top, "Advanced Setting")
+        local advanced_menu = findMenuItem(top, "Settings")
         assert.is_not_nil(advanced_menu)
-        local setup_backup_menu = findMenuItem(advanced_menu.sub_item_table, "Setup & Backup")
+        local setup_backup_menu = findMenuItem(advanced_menu.sub_item_table, "Backup & Updates")
         assert.is_not_nil(setup_backup_menu)
         assert.is_not_nil(findMenuItem(setup_backup_menu.sub_item_table, "Run First Setup Wizard"))
         assert.is_not_nil(findMenuItem(setup_backup_menu.sub_item_table, "Export Settings Backup"))
         assert.is_not_nil(findMenuItem(setup_backup_menu.sub_item_table, "Restore Settings Backup"))
-        local metadata_menu = findMenuItem(advanced_menu.sub_item_table, "Metadata Sync")
+        local metadata_menu = findMenuItem(advanced_menu.sub_item_table, "Metadata")
         assert.is_not_nil(metadata_menu)
         local preview_item = findMenuItem(metadata_menu.sub_item_table, "Preview Metadata")
         assert.is_not_nil(preview_item)
-        local device_menu = findMenuItem(advanced_menu.sub_item_table, "Device Identity")
+        local device_menu = findMenuItem(extra, "Device Identity")
         assert.is_not_nil(device_menu)
         assert.is_not_nil(findMenuItemByContains(device_menu.sub_item_table, "Device Name:"))
         assert.is_not_nil(findMenuItemByContains(device_menu.sub_item_table, "Device ID:"))
-        local network_menu = findMenuItem(advanced_menu.sub_item_table, "Tracking & Network")
+        local network_menu = findMenuItem(advanced_menu.sub_item_table, "Progress & Tracking")
         assert.is_not_nil(network_menu)
         assert.is_not_nil(findMenuItemByContains(network_menu.sub_item_table, "Network Mode:"))
         assert.is_not_nil(findMenuItem(network_menu.sub_item_table, "E-reader Friendly Mode"))
 
-        local shelf_menu = findMenuItem(advanced_menu.sub_item_table, "Shelf Sync Settings")
+        local shelf_menu = findMenuItem(advanced_menu.sub_item_table, "Shelf Sync")
         assert.is_not_nil(shelf_menu)
         local download_settings = findMenuItem(shelf_menu.sub_item_table, "Download Settings")
         assert.is_not_nil(download_settings)
@@ -4807,9 +5518,9 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         local menu = {}
         plugin:addToMainMenu(menu)
         local top = menu.grimmlink.sub_item_table
-        local advanced_menu = findMenuItem(top, "Advanced Setting")
+        local advanced_menu = findMenuItem(top, "Settings")
         assert.is_not_nil(advanced_menu)
-        local shelf_menu = findMenuItem(advanced_menu.sub_item_table, "Shelf Sync Settings")
+        local shelf_menu = findMenuItem(advanced_menu.sub_item_table, "Shelf Sync")
         assert.is_not_nil(shelf_menu)
         local download_settings = findMenuItem(shelf_menu.sub_item_table, "Download Settings")
         assert.is_not_nil(download_settings)
@@ -4824,9 +5535,9 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         plugin:addToMainMenu(menu)
 
         local top = menu.grimmlink.sub_item_table
-        local advanced_menu = findMenuItem(top, "Advanced Setting")
+        local advanced_menu = findMenuItem(top, "Settings")
         assert.is_not_nil(advanced_menu)
-        local shelf_menu = findMenuItem(advanced_menu.sub_item_table, "Shelf Sync Settings")
+        local shelf_menu = findMenuItem(advanced_menu.sub_item_table, "Shelf Sync")
         assert.is_not_nil(shelf_menu)
         local behavior_menu = findMenuItem(shelf_menu.sub_item_table, "Sync Behavior")
         assert.is_not_nil(behavior_menu)
@@ -4849,7 +5560,7 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         local top = menu.grimmlink.sub_item_table
         local sync_item = findMenuItem(top, "Sync Reading Progress")
         local bookmark_item = findMenuItem(top, "Pull Web Bookmarks")
-        local status_item = findMenuItem(top, "Status")
+        local status_item = findMenuItem(top, "Reading Status")
         local advanced_item = findMenuItem(top, "Advanced Sync")
         assert.is_nil(sync_item)
         assert.is_nil(bookmark_item)
@@ -4868,8 +5579,13 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         local top = menu.grimmlink.sub_item_table
         local sync_item = findMenuItem(top, "Sync Reading Progress")
         local bookmark_item = findMenuItem(top, "Pull Web Bookmarks")
-        local status_item = findMenuItem(top, "Status")
-        local advanced_item = findMenuItem(top, "Advanced Sync")
+        local status_item = findMenuItem(top, "Reading Status")
+        local notes=findMenuItem(top,"Notes & Bookmarks").sub_item_table
+        assert.is_nil(bookmark_item)
+        bookmark_item=findMenuItem(notes,"Pull Web Bookmarks")
+        local advanced_item = findMenuItem(notes, "Advanced Sync")
+        assert.are.equal(6,#top)
+        assert.is_not_nil(findMenuItem(top,"Progress History"))
         assert.is_not_nil(sync_item)
         assert.is_not_nil(bookmark_item)
         assert.is_not_nil(status_item)
@@ -5395,6 +6111,7 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         local upsert_cache_called = 0
         local completion_result = nil
         local plugin = newPlugin({
+            getAvailableDiskBytes = function() return 1024 * 1024 * 1024 end,
             shelf_sync_enabled = true,
             sync_regular_shelf_enabled = true,
             selected_regular_shelf_id = 1,
@@ -5505,6 +6222,64 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.is_true(fetched)
         assert.is_false(plugin._shelf_sync_running)
         assert.is_truthy(result.errors[1]:find("upstream timeout", 1, true))
+    end)
+
+    it("uses advertised features only on the same route and account", function()
+        local plugin = newPlugin()
+        plugin:rememberAdapterFeatures({magicShelfSync=false, shelfSnapshotV1=true})
+        assert.is_false(plugin:adapterFeatures().magicShelfSync)
+        plugin.username = "other"
+        assert.is_nil(plugin:adapterFeatures())
+        plugin.username = "reader"
+        plugin.active_url = "https://another.example"
+        assert.is_nil(plugin:adapterFeatures())
+    end)
+
+    it("does a fresh retry without a cached plan, removal drain or full-shelf cleanup", function()
+        local plugin = newPlugin({
+            shelf_sync_enabled=true, sync_regular_shelf_enabled=true, selected_regular_shelf_id=3,
+            sync_magic_shelf_enabled=true, selected_magic_shelf_id=4, two_way_shelf_delete_sync=true,
+            checkDiskSpaceForShelfItem=function() return true end,
+            refreshApiClient=function() return true end, requireReady=function() return true end,
+            _showSyncProgress=function() end, _closeSyncProgress=function() end, showShelfSyncMessage=function() end,
+            _updateSyncProgressPct=function() end, _broadcastSyncResult=function() end,
+        })
+        local loads, downloads, plans, probes = 0, 0, 0, 0
+        plugin.api.getCapabilities = function()
+            probes=probes+1
+            return {shelfSnapshotV1=true, magicShelfSync=false}
+        end
+        plugin.api.getShelfBooks = function(_,id,kind,snapshot)
+            assert.is_true(snapshot)
+            assert.are.equal("regular",kind)
+            loads=loads+1
+            return true, {{bookId=2,bookFileId=loads}}, 200
+        end
+        plugin.api.isAsyncDownloadAvailable=function() return false end
+        plugin.shelf_sync = {
+            prepareSyncPlan=function(_, opts)
+                plans=plans+1
+                if plans==2 then
+                    assert.is_true(opts.retry_ids["2"])
+                    assert.is_false(opts.remote_delete_sync)
+                end
+                return {result={synced=0,failed=0,skipped=0,deleted=0,errors={}},
+                    download_queue={{book_id=2,book=opts.preloaded_remote_books[1],title="Retry"}},
+                    cleanup={shelf_id=3,sync_start=1,remote_delete_sync=false}}
+            end,
+            resolveDownloadDir=function() return "/books" end,
+            executeDownload=function(_,item)
+                downloads=downloads+1
+                assert.are.equal(downloads,item.book.bookFileId)
+                return downloads==2,"timeout"
+            end,
+        }
+        plugin:syncShelfNow(false)
+        plugin.shelf_fast_sync_enabled=true
+        plugin.getCachedShelfBooks=function() error("retry should bypass cached books") end
+        plugin:retryFailedDownloads()
+        plugin:retryFailedDownloads()
+        assert.are.same({2,2,2,1},{loads,downloads,plans,probes})
     end)
 
     it("keeps every failed book and shows actionable HTTP 502 details", function()
@@ -5628,6 +6403,16 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         plugin:syncShelfNow(false, { _fetched_books = {} })
         local summary = UIManager:getLastShown()
         assert.is_truthy(summary.title:find("Failed", 1, true))
+        assert.are.equal("Retry Failed Downloads", summary.buttons[2][1].text)
+        local retry
+        plugin.syncShelfNow = function(_, _, opts) retry=opts end
+        plugin.username = "someone-else"
+        plugin:retryFailedDownloads()
+        assert.is_nil(retry)
+        plugin.username = "reader"
+        summary.buttons[2][1].callback()
+        assert.are.same({["1"]=true, ["2"]=true}, retry.retry_ids)
+        assert.are.equal(3,retry.selection_override.id)
         summary.buttons[1][1].callback()
         local issues = UIManager:getLastShown()
         assert.are.equal("First broken book", issues.buttons[1][1].text)
@@ -5691,6 +6476,22 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.are.equal("Regular book", issues.buttons[1][1].text)
         issues.buttons[2][1].callback()
         assert.is_truthy(UIManager:getLastShown().text:find("planning broke", 1, true))
+    end)
+
+    it("keeps Thai titles intact and distinguishes download speed from verification", function()
+        local plugin = newPlugin()
+        local title = string.rep("ก", 40)
+        local original = UIManager.forceRePaint
+        UIManager.forceRePaint = function() end
+        plugin:_showSyncProgress(1, 2, title .. "ข", {bytes=1048576, total=2097152, pct=50, rate=524288})
+        local downloading = UIManager:getLastShown().text
+        plugin:_showSyncProgress(1, 2, title, {bytes=2097152, total=2097152, pct=100, verifying=true})
+        local verifying = UIManager:getLastShown().text
+        UIManager.forceRePaint = original
+        assert.is_truthy(downloading:find(title .. "…", 1, true))
+        assert.is_truthy(downloading:find("0.50 MiB/s", 1, true))
+        assert.is_truthy(verifying:find("Verifying SHA-256", 1, true))
+        assert.is_nil(verifying:find("MiB/s", 1, true))
     end)
 
     it("downloads without shell tools and records the book only after publishing it", function()

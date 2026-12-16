@@ -490,7 +490,7 @@ function Grimmlink:runFirstRunSetupWizard(options)
     end
 
     local function askLocalUrl()
-        self:showTextInput(_("Local URL (home network)"), pending.server_url, "http://192.168.1.100:6060", false, function(server_url)
+        self:showTextInput(_("Local URL (home network)"), pending.server_url, "http://192.168.1.100:8085", false, function(server_url)
             local normalized = safeToString(server_url):gsub("/$", "")
             if normalized == "" or normalized == "http:/" or normalized == "https:/" then
                 self:showMessage(_("Local URL is required"), 2)
@@ -519,7 +519,7 @@ function Grimmlink:maybePromptFirstRunSetup()
             _("Start Setup"),
             _("Later"),
             function()
-                self:runFirstRunSetupWizard()
+                self:showConnectChoices()
             end,
             function()
                 self:dismissFirstRunSetupPrompt()

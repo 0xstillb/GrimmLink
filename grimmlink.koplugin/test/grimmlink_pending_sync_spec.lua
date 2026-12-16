@@ -59,7 +59,8 @@ describe("grimmlink_pending_sync", function()
                 calls.require_ready = calls.require_ready + 1
                 return true
             end,
-            syncPendingProgress = function(_, _, limit)
+            syncPendingProgress = function(_, _, limit, manual)
+                calls.manual = manual
                 calls.sync_progress = calls.sync_progress + 1
                 calls.progress_limit = limit
                 return 2, 1
@@ -89,6 +90,7 @@ describe("grimmlink_pending_sync", function()
         assert.are.equal(0, calls.wifi_prompt)
         assert.are.equal(1, calls.require_ready)
         assert.are.equal(1, calls.sync_progress)
+        assert.is_true(calls.manual)
         assert.are.equal(1, calls.sync_sessions)
         assert.are.equal(1, calls.sync_metadata)
         assert.are.equal(10, calls.progress_limit)
@@ -147,6 +149,19 @@ describe("grimmlink_pending_sync", function()
             pending_metadata = 3,
             pending_shelf_removals = 2,
         }, counters)
+    end)
+
+    it("leaves newly queued removals untouched during a reviewed sync", function()
+        local plugin = {
+            db = {getPendingShelfRemovals=function() return {{book_id=12,shelf_id=99}} end},
+            api = {removeBookFromShelf=function() error("unexpected removal") end},
+        }
+        local skip_ids = {}
+        pending_sync:processPendingShelfRemovals(plugin, {
+            shelf_id=99, shelf_type="regular", skip_download_ids=skip_ids,
+            allow_pending=function(entry) return entry.book_id==5 end,
+        })
+        assert.is_nil(skip_ids["12"])
     end)
 
     it("retries pending shelf removals on remote delete failure", function()

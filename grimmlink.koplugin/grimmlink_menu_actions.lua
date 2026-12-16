@@ -78,6 +78,7 @@ function M:showSyncSummary(plugin, safe_db_value_call)
 
     local db = plugin.db
     local pending_progress = type(db.getPendingProgressCount) == "function" and db:getPendingProgressCount() or 0
+    local paused = db.isProgressPaused and db:getPendingProgressCount(true) or 0
     local pending_sessions = type(db.getPendingSessionCount) == "function" and db:getPendingSessionCount() or 0
     local pending_metadata = 0
     if type(safe_db_value_call) == "function" then
@@ -91,7 +92,7 @@ function M:showSyncSummary(plugin, safe_db_value_call)
         pending_progress,
         pending_sessions,
         pending_metadata
-    ), 3)
+    ) .. (paused > 0 and T(_("\nAwaiting review: %1. Open the book and use Sync Reading Progress."), paused) or ""), 3)
 end
 
 function M:buildStatusItems(plugin, options)

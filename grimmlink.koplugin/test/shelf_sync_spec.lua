@@ -98,6 +98,30 @@ describe("GrimmLink shelf sync download directory", function()
     local original_os_rename = os.rename
     local original_reader_settings = _G.G_reader_settings
 
+    it("records a shared download once with all memberships and reserves distinct filenames across batches", function()
+        local rows={}
+        local sync=ShelfSync:new({
+            getShelfMappingsByShelf=function() return {} end,getAllShelfSyncEntries=function() return {} end,
+            upsertShelfSyncEntry=function(_,row) rows[#rows+1]=row return true end,
+        },{})
+        local regular,magic={id=2,type="regular"},{id=2,type="magic"}
+        local options={shelf_id=2,shelf_type="regular",remote_delete_sync=false,plan_batch_size=1,
+            download_dir="/storage/emulated/0/koreader/books",collection={changed={},tracked={},
+            memberships={["1"]={regular,magic},["2"]={magic}}},
+            preloaded_remote_books={{bookId=1,title="Test"},{bookId=2,title="Test"}}}
+        sync.buildSafeFilename=function() return "same.epub" end
+        options.plan_state=sync:prepareSyncPlan(options).plan_state
+        local plan=sync:prepareSyncPlan(options)
+        assert.are.equal(2,#plan.download_queue)
+        local item=plan.download_queue[1]
+        assert.are_not.equal(item.dest_path,plan.download_queue[2].dest_path)
+        sync:recordDownload(item,2,100,{}, {})
+        assert.are.equal(2,#rows)
+        assert.are.equal("regular",rows[1].shelf_type)
+        assert.are.equal("magic",rows[2].shelf_type)
+        assert.are.equal(rows[1].local_path,rows[2].local_path)
+    end)
+
     it("associates planning failures with the affected book title", function()
         local sync = ShelfSync:new({
             getShelfMappingsByShelf = function() return {} end,
@@ -111,6 +135,39 @@ describe("GrimmLink shelf sync download directory", function()
         assert.are.equal(1, plan.result.failed)
         assert.are.equal("Invalid name book", plan.result.book_issues[1].title)
         assert.is_truthy(plan.result.book_issues[1].reason:find("Invalid filename", 1, true))
+    end)
+
+    it("replans only failed IDs that still belong to the shelf and never cleans a subset", function()
+        local sync = ShelfSync:new({
+            getShelfMappingsByShelf = function() return {} end,
+            getAllShelfSyncEntries = function() return {} end,
+        }, { getShelfBooks = function()
+            return true, {
+                {bookId=1, fileName="one.epub", title="One"},
+                {bookId=2, fileName="new.epub", title="New", bookFileId=987},
+            }
+        end })
+        local plan = sync:prepareSyncPlan({
+            shelf_id=1, shelf_type="regular", retry_ids={ ["2"]=true, ["3"]=true },
+            download_dir="/storage/emulated/0/koreader/books", remote_delete_sync=true,
+            process_pending_shelf_removals = function() error("unexpected cleanup") end,
+        })
+        assert.is_false(plan.cleanup.remote_delete_sync)
+        assert.is_nil(plan.result.snapshot_token)
+        assert.are.equal(1, #plan.download_queue)
+        assert.are.equal(2, plan.download_queue[1].book_id)
+        assert.are.equal(987, plan.download_queue[1].book.bookFileId)
+    end)
+
+    it("keeps a book re-added to the shelf while downloads were in progress", function()
+        local entry = { book_id=3, shelf_id=5, shelf_type="regular", downloaded_by_grimmlink=1,
+            local_path="/books/three.epub", last_seen_in_shelf_at=1 }
+        local sync = ShelfSync:new({getAllShelfSyncEntries=function() return {entry} end}, {})
+        sync.deleteLocalBook = function() error("unexpected deletion") end
+        local cleanup = {shelf_id=5, shelf_type="regular", remote_delete_sync=true, sync_start=2}
+        assert.is_true(sync:needsCleanupVerification(cleanup))
+        cleanup.verified_members = {["3"]=true}
+        sync:runCleanupPhase(cleanup, {})
     end)
 
     it("passes file identity and capability to both download paths", function()
@@ -201,6 +258,21 @@ describe("GrimmLink shelf sync download directory", function()
             extension = "pdf",
         }, false)
         assert.are.equal("Magic Format_77.pdf", filename)
+    end)
+
+    it("keeps full Thai characters, book identity and extension within the staging budget", function()
+        local sync = ShelfSync:new({}, {})
+        local title = string.rep("ก", 80)
+        local book = { bookId = 1258, title = title, fileName = title .. ".epub" }
+        for _, original in ipairs({true, false}) do
+            local name = sync:buildSafeFilename(book, original)
+            assert.are.equal(string.rep("ก", 63) .. "_1258.epub", name)
+            assert.is_true(#(name .. ".grimmlink-download.tmp.part-1234567890abcdef") <= 255)
+        end
+        book.bookId = 1259
+        assert.matches("_1259%.epub$", sync:buildSafeFilename(book, true))
+        book.fileName = "สั้น.epub"
+        assert.are.equal(book.fileName, sync:buildSafeFilename(book, true))
     end)
 
     it("builds safe filename from mime-type fileFormat values", function()
@@ -745,6 +817,59 @@ describe("GrimmLink shelf sync download directory", function()
 
         assert.is_true(plan.result.cancelled == true)
         assert.is_true(#plan.result.errors > 0)
+    end)
+
+    it("previews multiple batches without creating folders, writing mappings or applying removals", function()
+        local writes = 0
+        local function write() writes = writes + 1 end
+        local stale = {book_id=4, shelf_id=11, shelf_type="regular", local_path="/books/d.epub",
+            remote_title="D", downloaded_by_grimmlink=1}
+        local sync = ShelfSync:new({
+            getShelfMappingsByShelf=function() return {stale} end,
+            getAllShelfSyncEntries=function() return {stale} end,
+            getPendingShelfRemovals=function() return {{book_id=3, shelf_id=11}} end,
+            upsertShelfSyncEntry=write, saveBookCache=write, deleteShelfSyncEntry=write,
+        }, {})
+        local books = {
+            {bookId=1, title="A", fileName="A.epub", fileFormat="EPUB", fileSizeKb=123},
+            {bookId=2, title="B", fileName="B.epub", fileFormat="EPUB"},
+            {bookId=3, title="C", fileName="C.epub", fileFormat="EPUB"},
+        }
+        local opts = {preview=true, shelf_id=11, shelf_type="regular", remote_delete_sync=true,
+            process_pending_shelf_removals=write, on_fetched_remote_books=write,
+            download_dir="/books/preview", plan_batch_size=1,
+            preloaded_remote_books=books}
+        local plan = sync:prepareSyncPlan(opts)
+        assert.is_truthy(plan.plan_state)
+        while plan.plan_state do
+            opts.plan_state = plan.plan_state
+            plan = sync:prepareSyncPlan(opts)
+        end
+        local preview = sync:describePreview(plan, books)
+        assert.are.equal(0, writes)
+        assert.is_nil(created_dirs["/books/preview"])
+        assert.is_nil(created_dirs[plan.cleanup.download_dir])
+        assert.are.equal(2, #preview.downloads)
+        assert.are.equal(123, preview.kb)
+        assert.are.equal(1, preview.unknown)
+        assert.are.equal(3, preview.pending[1].book_id)
+        assert.are.equal(4, preview.removals[1].book_id)
+    end)
+
+    it("does not delete a formerly shared file when only unlinking was reviewed", function()
+        local entry = {book_id=4,shelf_id=11,shelf_type="regular",downloaded_by_grimmlink=1}
+        local sync = ShelfSync:new({
+            getAllShelfSyncEntries=function() return {entry} end,
+            isBookTrackedInOtherShelf=function() return false end,
+        }, {})
+        sync.deleteLocalBook=function() error("file deletion was not reviewed") end
+        local checked = false
+        sync:runCleanupPhaseBatch({shelf_id=11,shelf_type="regular",remote_delete_sync=true,
+            allow_cleanup=function(row, file)
+                checked=true
+                return row.book_id==4 and not file
+            end}, {errors={}})
+        assert.is_true(checked)
     end)
 
     it("supports batched planning continuation for large shelves", function()

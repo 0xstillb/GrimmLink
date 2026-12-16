@@ -152,16 +152,12 @@ function Grimmlink:closeShelfSyncMessage()
     end
 end
 
-function Grimmlink:showShelfSyncMessage(text, timeout)
+function Grimmlink:showShelfSyncMessage(text, timeout, immediate)
     self._shelf_sync_message_pending = {
         text = text,
         timeout = timeout or 2,
     }
-    if self._shelf_sync_message_flush_scheduled then
-        return
-    end
-    self._shelf_sync_message_flush_scheduled = true
-    self:runAfterUiSettles(function()
+    local function flush()
         self._shelf_sync_message_flush_scheduled = nil
         local pending = self._shelf_sync_message_pending
         if not pending then
@@ -180,7 +176,14 @@ function Grimmlink:showShelfSyncMessage(text, timeout)
         }
         self._shelf_sync_message_widget = widget
         UIManager:show(widget)
-    end)
+    end
+    if immediate then
+        flush()
+        if UIManager.forceRePaint then UIManager:forceRePaint() end
+    elseif not self._shelf_sync_message_flush_scheduled then
+        self._shelf_sync_message_flush_scheduled = true
+        self:runAfterUiSettles(flush)
+    end
 end
 
 function Grimmlink:refreshTouchMenu(touchmenu_instance)

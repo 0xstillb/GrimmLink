@@ -71,7 +71,7 @@ local function onConnectedSocket(tcp, host, port)
     return connection
 end
 
-function M.request(req, timeout, run_worker, cancelled, trace, interactive)
+function M.request(req, timeout, run_worker, cancelled, trace, interactive, pause)
     local label = requestLabel(req)
     local function elapsed(started)
         return math.floor((socket.gettime() - started) * 1000 + 0.5)
@@ -89,10 +89,29 @@ function M.request(req, timeout, run_worker, cancelled, trace, interactive)
             return nil, classify(err) .. " (main TCP)", nil, true
         end
         local connect_budget = math.min(2, timeout)
-        tcp:settimeout(connect_budget, "b")
+        local poll = pause and socket.select and tcp.getpeername
+        tcp:settimeout(poll and 0 or connect_budget, "b")
         tcp:settimeout(connect_budget, "t")
         local started = socket.gettime()
         local connected, err = tcp:connect(host, port)
+        if poll and not connected and (err == "timeout" or err == "Operation already in progress") then
+            -- Android opens sockets in the foreground. Yield to the input loop
+            -- between polls, then hand off only a confirmed connection.
+            local deadline = started + connect_budget
+            err = "timeout"
+            while socket.gettime() < deadline do
+                if pause() then
+                    tcp:close()
+                    return nil, "cancelled"
+                end
+                local _, writable = socket.select({}, {tcp}, 0)
+                if writable and writable[1] then
+                    connected = tcp:getpeername()
+                    if not connected then err = "connection refused" end
+                    break
+                end
+            end
+        end
         trace(label, "main_tcp", elapsed(started), connected and "connected" or classify(err))
         if not connected then
             tcp:close()
@@ -131,10 +150,12 @@ function M.request(req, timeout, run_worker, cancelled, trace, interactive)
             if not file then return { error = "response cache unavailable" } end
         end
         local chunks, bytes, too_large = {}, 0, false
+        local first_chunk_ms
         worker_req.sink = function(chunk, err)
             if err then return nil, err end
             if not chunk then return 1 end
             if file then
+                if direct and not first_chunk_ms and #chunk > 0 then first_chunk_ms = elapsed(started) end
                 local ok, write_err = file:write(chunk)
                 if not ok then return nil, write_err end
                 bytes = bytes + #chunk
@@ -153,7 +174,8 @@ function M.request(req, timeout, run_worker, cancelled, trace, interactive)
         if too_large then return { error = "control response too large" } end
         if not call_ok or not request_ok or not closed then return { error = "HTTP worker failed" } end
         if type(status) ~= "number" then return { error = classify(status) } end
-        return { status = status, headers = headers, bytes = bytes, body = not file and table.concat(chunks) or nil }
+        return { status = status, headers = headers, bytes = bytes, first_chunk_ms = first_chunk_ms,
+            body = not file and table.concat(chunks) or nil }
     end)
     if tcp then tcp:close() end
     local stage = tcp and "worker_http_inherited" or "worker_http"
@@ -164,11 +186,15 @@ function M.request(req, timeout, run_worker, cancelled, trace, interactive)
         or "HTTP worker returned no result"
     trace(label, stage, elapsed(started), was_cancelled and "cancelled" or status or failure)
     if was_cancelled or not status then
-        if path then os.remove(path) end
+        if path and not (direct and req._grimmlink_preserve_partial) then os.remove(path) end
         return nil, was_cancelled and "cancelled" or (failure .. " (" .. stage .. ")"), nil,
             not was_cancelled and failure == "HTTP worker launch failed"
     end
     if direct then
+        if result.first_chunk_ms then
+            trace(label, "first_chunk", result.first_chunk_ms, result.status)
+            trace(label, "download_bytes", elapsed(started), result.bytes)
+        end
         req._grimmlink_on_direct(result.bytes or 0)
         if req.sink then req.sink(nil) end
         return 1, result.status, result.headers
