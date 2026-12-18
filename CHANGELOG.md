@@ -1,5 +1,9 @@
 # Changelog
 
+# [v4.1.1]
+
+- Start the open-book position check sooner and show the comparison promptly after a response, while keeping the reader responsive and checking the active book before displaying it.
+
 # [v4.1.0]
 
 - Use the paired reader transport directly for metadata pulls. Require a book ID or hash before login or network access and keep the file ID for cursor scope.

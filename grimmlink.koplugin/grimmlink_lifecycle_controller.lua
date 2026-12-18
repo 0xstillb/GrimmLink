@@ -383,7 +383,7 @@ function Grimmlink:scheduleOpenDocumentSession(reason)
         end
     end
     if UIManager and type(UIManager.scheduleIn) == "function" then
-        UIManager:scheduleIn(0.5, start_when_document_is_ready)
+        UIManager:scheduleIn(0.1, start_when_document_is_ready)
     else
         start_when_document_is_ready()
     end

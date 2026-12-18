@@ -1266,7 +1266,7 @@ function Grimmlink:finishProgressPull(context, state, response, code, manual, al
             end
         end
         if UIManager and type(UIManager.scheduleIn) == "function" then
-            UIManager:scheduleIn(1.0, show_conflict_dialog)
+            UIManager:scheduleIn(0.1, show_conflict_dialog)
         else
             show_conflict_dialog()
         end
