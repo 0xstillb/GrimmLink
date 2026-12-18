@@ -1067,6 +1067,32 @@ describe("GrimmLink helper methods", function()
         assert.are.equal("/remote", jumped_location)
     end)
 
+    it("starts the open pull promptly and ignores a response after switching books", function()
+        local plugin = newPlugin()
+        local original = UIManager.scheduleIn
+        local queue = {}
+        UIManager.scheduleIn = function(_, delay, callback)
+            queue[#queue + 1] = { delay = delay, callback = callback }
+        end
+        plugin.resolveBookByFilePath = function() return { file_hash = "quick-hash", book_id = 1 } end
+        local respond
+        plugin.runAdapterRequest = function(_, _, callback) respond = callback end
+        plugin:scheduleOpenDocumentSession()
+        assert.are.equal(0.1, queue[1].delay)
+        table.remove(queue, 1).callback()
+        assert.are.equal(0.1, queue[1].delay)
+        table.remove(queue, 1).callback()
+        assert.is_function(respond)
+        local old_session = plugin.current_session
+        respond(true, { location = "/80", progress = "/80", percentage = 80, timestamp = 500 }, 200)
+        assert.are.equal(0.1, queue[1].delay)
+        plugin.current_session = { file_hash = old_session.file_hash, file_path = old_session.file_path }
+        UIManager.reset()
+        table.remove(queue, 1).callback()
+        UIManager.scheduleIn = original
+        assert.is_nil(UIManager.getLastShown())
+    end)
+
     it("does not show a progress dialog when the positions match", function()
         local plugin = newPlugin()
         plugin.current_session = { file_hash = "hash-same", file_path = "/books/demo.epub" }

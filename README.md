@@ -133,6 +133,8 @@ Adapter 0.3 also shows recent progress upload results at `/api/grimmlink/v2/loca
 
 ### 📍 Reading Progress Sync
 
+When **Check Progress on Open** is enabled, the plugin starts the remote position check shortly after the reader is ready and displays the comparison as soon as the response is processed. Network and document loading can affect the time. The manual action remains available under **Sync Reading Progress**.
+
 With an Adapter advertising `readerRecoveryV1`, manual sync can retry a failed receipt after the underlying issue is fixed. Background polling never retries a terminal failure by itself. A newer upload for the same book and type prevents a stale retry. A reviewed position is acknowledged on the next progress sync for that pairing. Older conflicts without a receipt require separate review.
 
 If you turn a page or edit a note while waiting for an acknowledgement, the newer revision stays queued for the next sync. The earlier response does not mark that revision as sent.

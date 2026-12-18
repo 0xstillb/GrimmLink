@@ -140,7 +140,7 @@ function Grimmlink:startSession()
             pcall(UIManager.unschedule, UIManager, self._scheduled_session_open_sync)
         end
         self._scheduled_session_open_sync = doNetworkSync
-        UIManager:scheduleIn(1.0, doNetworkSync)
+        UIManager:scheduleIn(0.1, doNetworkSync)
     else
         doNetworkSync()
     end
