@@ -1,4 +1,5 @@
 local DataStorage = require("datastorage")
+local LogPrivacy = require("grimmlink_log_privacy")
 local _ok_lfs, lfs = pcall(require, "lfs")
 if not _ok_lfs then lfs = nil end
 
@@ -9,13 +10,6 @@ local FileLogger = {
     max_files = 5,
     _current_day = nil,
 }
-
-local function toString(value)
-    if value == nil then
-        return ""
-    end
-    return tostring(value)
-end
 
 local function fileSize(path)
     if not path or path == "" then
@@ -65,46 +59,8 @@ function FileLogger:getLogPath()
     return self.path
 end
 
-function FileLogger:_sanitizeMessage(message)
-    local text = toString(message)
-    if text == "" then
-        return text
-    end
-
-    -- Sensitive key/value redaction.
-    local patterns = {
-        "([Pp]assword%s*[:=]%s*)([^%s,;]+)",
-        "([Xx]%-%s*[Aa]uth%s*%-?%s*[Kk]ey%s*[:=]%s*)([^%s,;]+)",
-        "([Aa]uth%s*[Kk]ey%s*[:=]%s*)([^%s,;]+)",
-        "([Aa]uthorization%s*[:=]%s*)([^%s,;]+)",
-        "([Tt]oken%s*[:=]%s*)([^%s,;]+)",
-        "([Xx]%-%s*[Aa]uth%s*%-?%s*[Uu]ser%s*[:=]%s*)([^%s,;]+)",
-    }
-    for _, pattern in ipairs(patterns) do
-        text = text:gsub(pattern, "%1[REDACTED]")
-    end
-
-    -- Hide possible metadata payload dumps.
-    if text:find("payload_json", 1, true)
-        or text:find("\"highlights\"", 1, true)
-        or text:find("\"bookmarks\"", 1, true)
-        or text:find("\"annotations\"", 1, true)
-        or text:find("raw metadata payload", 1, true) then
-        return "[REDACTED_METADATA_PAYLOAD]"
-    end
-
-    -- Avoid logging full highlight/note/bookmark text bodies.
-    if text:find("highlight", 1, true) and text:find("text", 1, true) then
-        return "[REDACTED_HIGHLIGHT_TEXT]"
-    end
-    if text:find("bookmark", 1, true) and text:find("text", 1, true) then
-        return "[REDACTED_BOOKMARK_TEXT]"
-    end
-    if text:find("note", 1, true) and #text > 240 then
-        return "[REDACTED_NOTE_TEXT]"
-    end
-
-    return text
+function FileLogger:_sanitizeMessage(...)
+    return LogPrivacy.message(...)
 end
 
 function FileLogger:_listRotatedLogs()
@@ -196,7 +152,7 @@ function FileLogger:saveConnectionReport(report)
     local path = self:getLogDir() .. "/grimmlink-connection.log"
     local file = io.open(path, "w")
     if not file then return nil end
-    local wrote = file:write(os.date("!%Y-%m-%dT%H:%M:%SZ"), "\n", report, "\n")
+    local wrote = file:write(os.date("!%Y-%m-%dT%H:%M:%SZ"), "\n", self:_sanitizeMessage(report), "\n")
     local closed = file:close()
     if wrote and closed then return path end
 end
@@ -205,7 +161,7 @@ function FileLogger:saveSyncReport(report)
     local path = self:getLogDir() .. "/grimmlink-sync.log"
     local limit = self.max_sync_bytes or 32 * 1024
     local stamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
-    local entry = (stamp .. "\n" .. report):sub(1, limit - 2) .. "\n\n"
+    local entry = (stamp .. "\n" .. self:_sanitizeMessage(report)):sub(1, limit - 2) .. "\n\n"
     local size = fileSize(path)
     local mode = size + #entry > limit and "wb" or "ab"
     local file = io.open(path, mode)
@@ -230,16 +186,12 @@ function FileLogger:write(level, ...)
         return false
     end
 
-    local parts = {}
-    for i = 1, select("#", ...) do
-        parts[#parts + 1] = self:_sanitizeMessage(select(i, ...))
-    end
-
+    local message = self:_sanitizeMessage(...)
     local ok = pcall(function()
         file:write(string.format("[%s] [%s] %s\n",
             os.date("!%Y-%m-%dT%H:%M:%SZ"),
             tostring(level or "INFO"),
-            table.concat(parts, " ")
+            message
         ))
     end)
     safeClose(file)

@@ -154,7 +154,10 @@ describe("GrimmLink database helpers", function()
                         dedupe_key = args[4],
                     }
                 elseif sql:find("DELETE FROM pending_metadata_items", 1, true) then
-                    pending_rows = {}
+                    local args = last_bind[sql]
+                    if not sql:find("dedupe_key <>", 1, true) or pending_rows[1].dedupe_key ~= args[2] then
+                        pending_rows = {}
+                    end
                 elseif sql:find("DELETE FROM synced_metadata_items", 1, true) then
                     synced_rows = {}
                 end
@@ -276,6 +279,16 @@ describe("GrimmLink database helpers", function()
 
         assert.is_true(db:upsertPendingProgress("hash-1", "{\"percentage\":42}"))
         local rows = db:getPendingProgress(10)
+        assert.is_true(db:deletePendingProgress(1, rows[1].payload_json))
+        assert.are.equal("SELECT changes()",prepared_sql[#prepared_sql])
+        local deletion = prepared_sql[#prepared_sql-1]
+        assert.is_truthy(deletion:find("AND payload_json = ? AND paused = 0", 1, true))
+        assert.are.same({1,rows[1].payload_json}, bound_values[deletion])
+        assert.is_true(db:pausePendingProgress(1, "hash-1"))
+        local pause = prepared_sql[#prepared_sql]
+        assert.is_truthy(pause:find("SET paused = 1 WHERE id = ? AND file_hash = ?", 1, true))
+        assert.is_nil(pause:find("payload_json", 1, true))
+        assert.are.same({1,"hash-1"}, bound_values[pause])
 
         local joined = table.concat(prepared_sql, "\n")
         assert.is_true(joined:find("VALUES (?, 'native', ?, 0, ?, NULL, ?)", 1, true) ~= nil)

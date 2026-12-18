@@ -88,7 +88,7 @@ local function normalizeExactRatingState(state, summary_rating)
     if scale ~= 10 or value < 1 or value > 10 or stored_summary_rating < 1 or stored_summary_rating > 5 then
         return nil
     end
-    if summary_rating and stored_summary_rating ~= summary_rating then
+    if stored_summary_rating ~= summary_rating then
         return nil
     end
 
@@ -135,6 +135,35 @@ local function extractRating(doc_settings)
     }
 end
 
+-- Encode only numeric geometry. A Lua table address is neither portable nor stable.
+local function encodePosition(pos, boxes)
+    if type(pos) ~= "table" then return safeToString(pos) end
+    if not (tonumber(pos.page) and tonumber(pos.x) and tonumber(pos.y)) then return nil end
+    local fields = { pos.page, pos.x, pos.y, pos.zoom or "", pos.rotation or "" }
+    for _, box in ipairs(type(boxes) == "table" and boxes or {}) do
+        if tonumber(box.x) and tonumber(box.y) and tonumber(box.w) and tonumber(box.h) then
+            fields[#fields+1] = table.concat({box.x, box.y, box.w, box.h}, ",")
+        end
+    end
+    return "glpdf1:" .. table.concat(fields, ";")
+end
+
+function Extractor.decodePosition(value)
+    if type(value) ~= "string" or not value:match("^glpdf1:") then return end
+    local fields = {}
+    for field in (value:sub(8) .. ";"):gmatch("(.-);") do fields[#fields+1] = field end
+    local pos = { page = tonumber(fields[1]), x = tonumber(fields[2]), y = tonumber(fields[3]),
+        zoom = tonumber(fields[4]), rotation = tonumber(fields[5]) }
+    if not (pos.page and pos.x and pos.y) then return end
+    local boxes = {}
+    for i = 6, #fields do
+        local x, y, w, h = fields[i]:match("^([^,]+),([^,]+),([^,]+),([^,]+)$")
+        if not (tonumber(x) and tonumber(y) and tonumber(w) and tonumber(h)) then return end
+        boxes[#boxes+1] = { x = tonumber(x), y = tonumber(y), w = tonumber(w), h = tonumber(h) }
+    end
+    return pos, boxes
+end
+
 local function normalizeEntry(entry)
     if type(entry) ~= "table" then
         return nil
@@ -148,9 +177,10 @@ local function normalizeEntry(entry)
         chapter = trim(entry.chapter or entry.chapter_title),
         color = safeToString(entry.color),
         drawer = safeToString(entry.drawer),
-        pos0 = safeToString(entry.pos0),
-        pos1 = safeToString(entry.pos1),
-        location = safeToString(entry.location),
+        pos0 = encodePosition(entry.pos0),
+        pos1 = encodePosition(entry.pos1, entry.pboxes),
+        location = type(entry.location) == "string" and entry.location or nil,
+        grimmlink_remote_type = entry.grimmlink_remote_type,
         grimmlink_source = safeToString(entry.grimmlink_source),
         grimmlink_remote_id = safeToString(entry.grimmlink_remote_id),
         grimmlink_dedupe_key = safeToString(entry.grimmlink_dedupe_key),
@@ -159,6 +189,9 @@ local function normalizeEntry(entry)
 end
 
 local function classifyEntry(entry)
+    if entry.grimmlink_remote_type == "bookmark" or entry.grimmlink_remote_type == "annotation" then
+        return entry.grimmlink_remote_type
+    end
     local has_pos = isNonEmpty(entry.pos0) or isNonEmpty(entry.pos1)
     local has_color = isNonEmpty(entry.color) or isNonEmpty(entry.drawer)
     local has_text = isNonEmpty(entry.text)
@@ -214,6 +247,7 @@ local function extractAnnotations(doc_settings, live_annotations)
                     note = normalized.note,
                     datetime = normalized.datetime,
                     page = normalized.page,
+                    pageno = normalized.pageno,
                     chapter = normalized.chapter,
                     color = normalized.color,
                     drawer = normalized.drawer,
@@ -285,7 +319,7 @@ function Extractor.extract(opts)
 
     local has_read = readFrom(live_doc_settings)
     local has_signal = rating ~= nil or #highlights > 0 or #bookmarks > 0
-    if not has_read or not has_signal then
+    if not has_read or (not has_signal and type(live_annotations) ~= "table") then
         loaded_doc_settings = loadDocSettingsByPath(file_path)
         readFrom(loaded_doc_settings)
     end

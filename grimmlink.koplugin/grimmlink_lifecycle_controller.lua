@@ -413,10 +413,12 @@ function Grimmlink:onEndOfBook()
 end
 
 function Grimmlink:onAnnotationsModified()
-    if not self.enabled or not self.metadata_sync_enabled then
+    if self._applying_remote_metadata or not self.enabled or not self.metadata_sync_enabled then
         return
     end
+    local session = self.current_session
     self:runAfterUiSettles(function()
+        if self.current_session ~= session then return end
         local queued = self:extractAndQueueCurrentMetadata("annotations-modified")
         local queued_count = queued and queued.queued and tonumber(queued.queued.queued) or 0
         if queued_count > 0 and self:isOnline() then
@@ -433,7 +435,14 @@ function Grimmlink:onCloseDocument()
     end, {}, { silent = true })
 end
 
+local function resetRoute(api)
+    if not api then return end
+    api.route_epoch = (api.route_epoch or 0) + 1
+    api.route_result, api.route_retry = nil, nil
+end
+
 function Grimmlink:onSuspend()
+    resetRoute(self.api)
     if self._pending_job then self._pending_job.dispose() end
     self._resume_generation=nil
     self:invokeSafely("suspend document", function()
@@ -452,7 +461,7 @@ end
 
 function Grimmlink:onResume()
     self:ensureMainMenuRegistered()
-    if self.api then self.api.route_result,self.api.route_retry=nil,nil end
+    resetRoute(self.api)
     self._last_resume_at = nowUtc()
     self:scheduleOpenDocumentSession("resume")
 
@@ -513,7 +522,7 @@ function Grimmlink:onResume()
 end
 
 function Grimmlink:onNetworkConnected()
-    if self.api then self.api.route_result,self.api.route_retry=nil,nil end
+    resetRoute(self.api)
     local grace_seconds = tonumber(self.resume_network_grace_seconds) or 12
     if self._last_resume_at and grace_seconds > 0 and (nowUtc() - self._last_resume_at) < grace_seconds then
         return

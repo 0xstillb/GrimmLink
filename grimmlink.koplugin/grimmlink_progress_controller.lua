@@ -104,7 +104,7 @@ end
 function Grimmlink:calculateBookHash(file_path)
     local file = io.open(file_path, "rb")
     if not file then
-        self:logWarn("GrimmLink: unable to open file for hashing", file_path)
+        self:logWarn("GrimmLink: unable to open file for hashing")
         return nil
     end
 
@@ -312,16 +312,6 @@ function Grimmlink:progressDifferenceExceeded(left, right)
     end
 
     return false
-end
-
-function Grimmlink:shouldPromptBeforeApplyingRemoteProgress(local_snapshot, remote_snapshot)
-    if not self:hasMeaningfulProgress(remote_snapshot) then
-        return false
-    end
-    if not self:hasMeaningfulProgress(local_snapshot) then
-        return true
-    end
-    return self:progressDifferenceExceeded(local_snapshot, remote_snapshot)
 end
 
 function Grimmlink:buildStoredLocalSnapshot(state)
@@ -567,14 +557,6 @@ function Grimmlink:jumpToLocation(location, opts)
     return false
 end
 
-function Grimmlink:documentHasPages()
-    local document_info = self.ui and self.ui.document and self.ui.document.info
-    if document_info and document_info.has_pages ~= nil then
-        return document_info.has_pages and true or false
-    end
-    return self.ui and self.ui.paging ~= nil or false
-end
-
 function Grimmlink:applyRemoteProgress(remote_snapshot)
     if not remote_snapshot then
         return false
@@ -636,15 +618,6 @@ local function progressPageLabel(snapshot)
     return string.format("%s / %s", snapshot.currentPage, snapshot.totalPages)
 end
 
-function Grimmlink:progressLabel(snapshot)
-    if not snapshot then
-        return _("unknown")
-    end
-    local percent = snapshot.percentage and string.format("%.1f%%", snapshot.percentage) or _("unknown")
-    local page = progressPageLabel(snapshot)
-    return T(_("%1, page %2"), percent, page)
-end
-
 function Grimmlink:sourceLabel(snapshot)
     if snapshot and type(snapshot.device) == "string" and isNonEmpty(snapshot.device) then
         return snapshot.device
@@ -675,6 +648,13 @@ function Grimmlink:buildConflictDialogText(local_snapshot, remote_snapshot)
         T(_("- updated: %1"), formatTimestamp(remote_snapshot.timestamp)),
         T(_("- source: %1"), self:sourceLabel(remote_snapshot)),
     }, "\n")
+end
+
+local delivery = require("grimmlink_delivery")
+local function reviewed(plugin, hash)
+    if delivery.reviewed(plugin.api, hash) and plugin.schedulePendingSync then
+        plugin:schedulePendingSync("confirm position review", 0.5)
+    end
 end
 
 local function isConflict(response)
@@ -735,6 +715,7 @@ function Grimmlink:sendReviewedProgress(session, local_snapshot, remote)
             self:showMessage(_("Remote progress changed. Review both positions again."), 3)
             self:manualPullProgress()
         elseif ok then
+            reviewed(self, hash)
             self.db:deletePendingProgressByHash(hash)
             self:rememberLocalSnapshot(hash, current, "keep-local")
             self:rememberRemoteSnapshot(hash, current, "keep-local")
@@ -779,6 +760,7 @@ function Grimmlink:showProgressConflictDialog(file_hash, local_snapshot, remote_
             pcall(self.file_logger.saveSyncReport, self.file_logger, report)
         end
         if applied then
+            reviewed(self, file_hash)
             if self.db and self.db.deletePendingProgressByHash then self.db:deletePendingProgressByHash(file_hash) end
             self:rememberRemoteSnapshot(file_hash, remote_snapshot, "remote-use")
             self:rememberLocalSnapshot(file_hash, remote_snapshot, "remote-use")
@@ -946,6 +928,7 @@ function Grimmlink:pushProgressSnapshot(snapshot, reason, silent)
         return false
     end
     if isConflict(response) then
+        delivery.rememberConflict(self.api, snapshot.bookHash, response)
         self:pauseProgress(snapshot.bookHash, payload)
         if not silent then self:showMessage(_("Progress paused. Use Sync Reading Progress to review both positions."), 4) end
         return false
@@ -961,8 +944,8 @@ function Grimmlink:pushProgressSnapshot(snapshot, reason, silent)
     end
 
     local _api_error, api_error_class = self:classifyApiOutcome(code, response)
-    self:logWarn("GrimmLink progress push failed:", response)
-    if api_error_class == "permanent_not_found" or api_error_class == "permanent_invalid" then
+    self:logWarn("GrimmLink progress push failed:", tonumber(code) or "transport", api_error_class)
+    if not self.api.device_token and (api_error_class == "permanent_not_found" or api_error_class == "permanent_invalid") then
         if not silent then
             self:showMessage(T(_("Progress sync failed:\n%1"), safeToString(response)), 4)
         end
@@ -994,6 +977,8 @@ function Grimmlink:syncPendingProgress(silent, limit, manual, request_api)
         return synced, failed
     end
     local api = request_api or self.api
+    local retries = manual and (api.manual_retries or {}) or nil
+    delivery.flushReviews(api)
     local pending = self.db:getPendingProgress(limit or 100)
     local now = nowUtc()
 
@@ -1006,7 +991,7 @@ function Grimmlink:syncPendingProgress(silent, limit, manual, request_api)
         return delay
     end
 
-    for _, item in ipairs(pending) do
+    for _index, item in ipairs(pending) do
         if not self:isTrackingEnabled(item.file_hash, nil) then
             -- Keep queued rows for this book untouched while tracking is disabled.
         else
@@ -1016,12 +1001,18 @@ function Grimmlink:syncPendingProgress(silent, limit, manual, request_api)
             end
 
             if can_try then
-                local ok, payload = pcall(json.decode, item.payload_json)
+                local sent_payload = item.payload_json
+                local ok, payload = pcall(json.decode, sent_payload)
                 if not ok or type(payload) ~= "table" then
-                    self.db:deletePendingProgress(item.id)
+                    if self.db.pausePendingProgress then
+                        self.db:pausePendingProgress(item.id, item.file_hash)
+                    else
+                        self.db:incrementPendingProgressRetry(item.id, sent_payload)
+                    end
                     failed = failed + 1
                 else
-                    local success, response, code = api:updateProgress(payload)
+                    local success, response, code = api:updateProgress(payload, retries)
+                    if isConflict(response) then delivery.rememberConflict(api, item.file_hash, response) end
                     -- A previous delivery may already have written this page.
                     -- Only reconcile an exact match read back from Grimmory.
                     local confirmed
@@ -1040,46 +1031,57 @@ function Grimmlink:syncPendingProgress(silent, limit, manual, request_api)
                         -- Keep this exact request until the Adapter returns the final receipt.
                         if not silent then self:showMessage(_("Position queued on Adapter"),2) end
                     elseif not confirmed and isConflict(response) then
-                        if self:pauseProgress(item.file_hash, payload) then
+                        local stored
+                        if self.db.pausePendingProgress then
+                            stored = self.db:pausePendingProgress(item.id, item.file_hash)
+                        else
+                            stored = self:pauseProgress(item.file_hash, payload)
+                        end
+                        if stored then
                             paused = paused + 1
                         else
-                            self.db:incrementPendingProgressRetry(item.id)
+                            self.db:incrementPendingProgressRetry(item.id, sent_payload)
                             failed = failed + 1
                         end
                     elseif success then
-                        self.db:deletePendingProgress(item.id)
-                        synced = synced + 1
-                        self:rememberLocalSnapshot(item.file_hash, {
-                            file_path = payload.file_path,
-                            bookId = payload.bookId,
-                            document = payload.document,
-                            bookType = payload.bookType or payload.fileFormat,
-                            progress = payload.progress,
-                            location = payload.location,
-                            percentage = tonumber(payload.percentage),
-                            currentPage = payload.currentPage,
-                            totalPages = payload.totalPages,
-                            timestamp = payload.timestamp or nowUtc(),
-                        }, "queued-progress-pushed")
-                        self:rememberRemoteSnapshot(item.file_hash, confirmed or {
-                            bookId = payload.bookId,
-                            document = payload.document,
-                            bookType = payload.bookType or payload.fileFormat,
-                            progress = payload.progress,
-                            location = payload.location,
-                            percentage = tonumber(payload.percentage),
-                            currentPage = payload.currentPage,
-                            totalPages = payload.totalPages,
-                            device = payload.device,
-                            deviceId = payload.deviceId or payload.device_id,
-                            timestamp = payload.timestamp or nowUtc(),
-                        }, "queued-progress-pushed")
+                        local removed, reason = self.db:deletePendingProgress(item.id, sent_payload)
+                        if removed then
+                            if confirmed then delivery.reviewed(api, item.file_hash) end
+                            synced = synced + 1
+                            self:rememberLocalSnapshot(item.file_hash, {
+                                file_path = payload.file_path,
+                                bookId = payload.bookId,
+                                document = payload.document,
+                                bookType = payload.bookType or payload.fileFormat,
+                                progress = payload.progress,
+                                location = payload.location,
+                                percentage = tonumber(payload.percentage),
+                                currentPage = payload.currentPage,
+                                totalPages = payload.totalPages,
+                                timestamp = payload.timestamp or nowUtc(),
+                            }, "queued-progress-pushed")
+                            self:rememberRemoteSnapshot(item.file_hash, confirmed or {
+                                bookId = payload.bookId,
+                                document = payload.document,
+                                bookType = payload.bookType or payload.fileFormat,
+                                progress = payload.progress,
+                                location = payload.location,
+                                percentage = tonumber(payload.percentage),
+                                currentPage = payload.currentPage,
+                                totalPages = payload.totalPages,
+                                device = payload.device,
+                                deviceId = payload.deviceId or payload.device_id,
+                                timestamp = payload.timestamp or nowUtc(),
+                            }, "queued-progress-pushed")
+                        elseif reason ~= "superseded" then
+                            failed = failed + 1
+                        end
                     else
                         local _api_error, api_error_class = self:classifyApiOutcome(code, response)
-                        if api_error_class == "permanent_not_found" or api_error_class == "permanent_invalid" then
-                            self.db:deletePendingProgress(item.id)
+                        if not api.device_token and (api_error_class == "permanent_not_found" or api_error_class == "permanent_invalid") then
+                            self.db:deletePendingProgress(item.id, sent_payload)
                         else
-                            self.db:incrementPendingProgressRetry(item.id)
+                            self.db:incrementPendingProgressRetry(item.id, sent_payload)
                         end
                         failed = failed + 1
                     end
@@ -1357,7 +1359,7 @@ function Grimmlink:startProgressPull(context, manual, on_done)
         end
         if success == false then
             local _api_error, api_error_class = self:classifyApiOutcome(code, response)
-            self:logWarn("GrimmLink progress pull failed:", safeToString(response or code))
+            self:logWarn("GrimmLink progress pull failed:", tonumber(code) or "transport")
             if pending.manual then
                 if code == 404 and self:isProgressPaused(context.file_hash) then
                     local dialog
@@ -1366,7 +1368,10 @@ function Grimmlink:startProgressPull(context, manual, on_done)
                         buttons = {{
                             { text = _("Resume Sync"), callback = function()
                                 UIManager:close(dialog)
-                                if session == self.current_session then self.db:deletePendingProgressByHash(context.file_hash) end
+                                if session == self.current_session then
+                                    reviewed(self, context.file_hash)
+                                    self.db:deletePendingProgressByHash(context.file_hash)
+                                end
                             end },
                             { text = _("Decide Later"), callback = function() UIManager:close(dialog) end },
                         }},
@@ -1436,22 +1441,6 @@ function Grimmlink:manualPullProgress()
     else
         start()
     end
-end
-
-function Grimmlink:resolveCurrentDocumentBookId(preferred_book_id)
-    if preferred_book_id then
-        return maybeNumber(preferred_book_id) or preferred_book_id
-    end
-    if self.current_session and self.current_session.book_id then
-        return maybeNumber(self.current_session.book_id) or self.current_session.book_id
-    end
-    if self.ui and self.ui.document and self.ui.document.file then
-        local cached = self:resolveBookByFilePath(tostring(self.ui.document.file))
-        if cached and cached.book_id then
-            return maybeNumber(cached.book_id) or cached.book_id
-        end
-    end
-    return nil
 end
 
 end

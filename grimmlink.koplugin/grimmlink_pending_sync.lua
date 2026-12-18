@@ -109,7 +109,7 @@ function M:syncPendingNow(plugin, silent, opts)
     local metadata_synced, metadata_failed, metadata_err = self:runQueueStep(
         plugin,
         "syncPendingMetadata",
-        opts.metadata_limit, nil, opts.job
+        opts.metadata_limit, not silent, opts.job
     )
     if metadata_err then
         step_errors[#step_errors + 1] = "Metadata queue error: " .. metadata_err

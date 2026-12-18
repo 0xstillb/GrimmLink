@@ -55,8 +55,10 @@ function M.install(Grimmlink, deps)
     function Grimmlink:rememberQueueResult(summary)
         local done = (summary.progress_synced or 0) + (summary.sessions_synced or 0) + (summary.metadata_synced or 0)
         local failures = (summary.progress_failed or 0) + (summary.sessions_failed or 0) + (summary.metadata_failed or 0)
-        if done + failures + (summary.progress_paused or 0) > 0 then
-            save(self, "queue", {at=deps.nowUtc(), done=done, failed=failures})
+        local accepted = summary.adapter_queued or 0
+        local errors = #(summary.step_errors or {})
+        if done + failures + accepted + errors + (summary.progress_paused or 0) > 0 then
+            save(self, "queue", {at=deps.nowUtc(), done=done, failed=failures, accepted=accepted, errors=errors})
         end
     end
 
@@ -76,58 +78,86 @@ function M.install(Grimmlink, deps)
         local paused = self.db.isProgressPaused and self.db:getPendingProgressCount(true) or 0
         local failures = self:failedDownloadCount()
         local queue, shelf = read(self, "queue"), read(self, "shelf")
-        local route = self.active_url_source or _("not tested")
-        local checked=self.api and self.api.route_result
+        local paired = self:activePair()
+        local checked = self.api and self.api.route_result
+        local route = paired and _("not tested") or self.active_url_source or _("not tested")
         if checked then
-            route=(checked.source=="local" and _("LAN") or _("Remote")).." · "..checked.ms.." ms"
-            self._direct_status=checked.status
-        elseif self:activePair() then route=_("not tested") end
+            route = checked.source == "local" and _("LAN") or _("Remote")
+            if checked.ms then route = route .. " · " .. checked.ms .. " ms" end
+        end
         local text = {
             _("GrimmLink · Sync Center"),
             self:isOnline() and T(_("Network available · Route: %1"), route) or _("Offline"),
             T(_("Pending: %1 positions · %2 sessions · %3 metadata"), q.pending_progress or 0,
                 q.pending_sessions or 0, q.pending_metadata or 0),
-            T(_("Awaiting review: %1 · Shelf removals: %2"), paused, q.pending_shelf_removals or 0),
-            T(_("Failed downloads on selected shelf: %1"), failures),
         }
-        if self:activePair() and self._direct_status then
-            local last=self._direct_status
-            text[#text+1]=T(_("Last check · Grimmory %1 · %2 queued on Adapter"),
-                (last.upstream or {}).state or "?",(last.uploads or {}).pending or 0)
+        if paused > 0 then
+            text[#text + 1] = T(_("Awaiting review: %1 · Open the book → Sync Reading Progress"), paused)
+        end
+        if (q.pending_shelf_removals or 0) > 0 then
+            text[#text + 1] = T(_("Shelf removals: %1"), q.pending_shelf_removals)
+        end
+        if failures > 0 then
+            text[#text + 1] = T(_("Failed downloads on selected shelf: %1"), failures)
+        end
+        -- A route is invalidated on network or profile changes. Never reuse
+        -- a previous device's counters after that point.
+        local last = checked and checked.status
+        if paired and last then
+            local uploads = last.uploads or {}
+            text[#text + 1] = T(_("Last check · Grimmory %1 · %2 queued on Adapter"),
+                (last.upstream or {}).state or "?", uploads.pending or 0)
+            if (uploads.conflict or 0) > 0 or (uploads.failed or 0) > 0 then
+                text[#text + 1] = T(_("Adapter conflicts: %1 · Failed: %2"), uploads.conflict or 0, uploads.failed or 0)
+            end
         end
         if queue.at then
-            text[#text+1] = T(_("Queue %1 · %2 synced · %3 failed"), deps.formatTimestamp(queue.at), queue.done, queue.failed)
+            local line = T(_("Queue %1 · %2 synced · %3 failed"), deps.formatTimestamp(queue.at), queue.done, queue.failed)
+            if (queue.accepted or 0) > 0 then line = line .. T(_(" · %1 sent to Adapter"), queue.accepted) end
+            if (queue.errors or 0) > 0 then line = line .. T(_(" · %1 queue errors"), queue.errors) end
+            text[#text + 1] = line
         end
         if shelf.at then
             text[#text+1] = shelf.cancelled and _("Last shelf sync cancelled") or
                 T(_("Shelf %1 · %2 downloaded · %3 issues"), deps.formatTimestamp(shelf.at), shelf.done, shelf.issues)
         end
-        local rows = {
-            {{_("Sync Pending"), function() self:startPendingSync() end, true},
-             {_("Test Connection"), function() self:testConnection(true) end}},
-        }
-        if self.shelf_sync_enabled then
-            table.insert(rows, 1, {{_("Sync All"), function()
-                self:startPendingSync({include_shelves=true})
-            end, true}})
-            rows[#rows+1] = {{_("Preview Changes"), function() self:previewShelf() end},
-                {_("Sync Shelves"), function() self:syncShelfNow(false) end}}
-            if failures > 0 then rows[#rows+1] = {{_("Retry Failed Downloads"), function() self:retryFailedDownloads() end}} end
+        local rows = {}
+        if not self.enabled then
+            text[#text + 1] = _("Enable GrimmLink in Settings → Advanced.")
+        elseif not self:isConnectionConfigured() then
+            rows[1] = {{_("Connect to GrimmLink"), function() self:showConnectChoices() end, true}}
+        else
+            local count = #self:getShelfSelections()
+            local canSyncShelves = self.shelf_sync_enabled and count > 0
+            if canSyncShelves then
+                rows[1] = {{_("Sync All"), function() self:startPendingSync({include_shelves = true}) end, true}}
+            end
+            rows[#rows + 1] = {
+                {_("Sync Pending"), function() self:startPendingSync() end, true},
+                {_("Test Connection"), function() self:testConnection(true) end},
+            }
+            local shelves = {{T(_("My Shelves (%1)"), count), function() self:showMyShelves() end}}
+            if canSyncShelves then
+                shelves[2] = {_("Preview Changes"), function() self:previewShelf() end}
+            end
+            rows[#rows + 1] = shelves
+            local issues = {}
+            if canSyncShelves and failures > 0 then
+                issues[1] = {_("Retry Failed Downloads"), function() self:retryFailedDownloads() end}
+            end
+            if shelf.errors and #shelf.errors > 0 then
+                issues[#issues + 1] = {_("View Issues"), function() self:_showShelfSyncIssues(shelf, 1) end, true}
+            end
+            if #issues > 0 then rows[#rows + 1] = issues end
+            if paired and (self._edition_count or 0) > 0 then
+                rows[#rows + 1] = {{T(_("Review %1 book updates"), self._edition_count),
+                    function() self:showBookUpdates() end, true}}
+            end
+            if self.current_session then
+                rows[#rows + 1] = {{_("Continue Reading"), function() self:showContinueReading() end}}
+            end
         end
-        if self.current_session and self.current_session.file_hash then
-            rows[#rows+1] = {{_("Progress History"), function() self:showProgressHistory() end},
-                {_("Sync Reading Progress"), function() self:manualPullProgress() end}}
-        end
-        if self:activePair() then
-            rows[#rows+1]={{_("Book Updates"),function() self:showBookUpdates() end},
-                {_("Library Repair"),function() self:inspectLibrary() end}}
-        end
-        if shelf.errors and #shelf.errors>0 then
-            rows[#rows+1]={{_("View Issues"),function() self:_showShelfSyncIssues(shelf,1) end}}
-        end
-        rows[#rows+1] = {{_("Continue Reading"), function() self:showContinueReading() end},
-            {_("Settings"),function() self:showGrimmLinkSettings() end}}
-        rows[#rows+1] = {{_("Refresh"), function() self:showSyncCenter() end}, {_("Close")}}
+        rows[#rows + 1] = {{_("Refresh"), function() self:showSyncCenter() end, true}, {_("Close")}}
         return dialog(table.concat(text, "\n"), rows, true)
     end
 

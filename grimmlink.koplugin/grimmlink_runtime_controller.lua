@@ -1,4 +1,5 @@
 local M = {}
+local LogPrivacy = require("grimmlink_log_privacy")
 local has_trapper, Trapper = pcall(require, "ui/trapper")
 
 function M.install(Grimmlink, deps)
@@ -13,21 +14,21 @@ function M.install(Grimmlink, deps)
     local unpack_values = deps.unpack_values or table.unpack or unpack
 
 function Grimmlink:log(level, ...)
-    local args = { ... }
+    local message = LogPrivacy.message(...)
     if level == "warn" then
-        logger.warn(unpack_values(args))
+        logger.warn(message)
     elseif level == "err" then
-        logger.err(unpack_values(args))
+        logger.err(message)
     elseif level == "dbg" then
         if self.debug_logging then
-            logger.dbg(unpack_values(args))
+            logger.dbg(message)
         end
     else
-        logger.info(unpack_values(args))
+        logger.info(message)
     end
 
     if self.file_logger and self.log_to_file then
-        self.file_logger:write(level:upper(), unpack_values(args))
+        self.file_logger:write(level:upper(), message)
     end
 end
 
@@ -78,7 +79,8 @@ function Grimmlink:requireReady(opts)
         return true
     end
     if not opts.silent then
-        self:showMessage(_("GrimmLink is still starting up"), 2)
+        self:showMessage(self.enabled == false and _("Enable GrimmLink in Settings → Advanced.")
+            or _("GrimmLink is still starting up"), 3)
     end
     return false
 end

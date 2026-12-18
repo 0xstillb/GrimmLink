@@ -548,6 +548,7 @@ function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fall
     local server_url, remote_url = self.server_url, self.remote_url
     local username, password = self.username, self.password
     local revision = api.session_context_revision
+    local route_epoch = api.route_epoch
     local expected_token = api.session_token
     local previous_attempt = api._last_auth_attempt
     local transport = self:getSocketHandoff(worker_api, interactive)
@@ -682,7 +683,9 @@ function Grimmlink:runAdapterRequest(request, on_done, trap_widget, disable_fall
         if not result then
             return on_done(false, _("Background Adapter request returned no result"))
         end
-        if api.reader_route then
+        -- A write can finish successfully after Wi-Fi changes. Accept its result
+        -- without reviving the previous network's cached route or backoff.
+        if api.reader_route and api.route_epoch == route_epoch then
             api.route_result,api.route_retry=result.route_result,result.route_retry
             if result.route_result then self.active_url_source=result.route_result.source end
         end

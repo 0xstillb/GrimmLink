@@ -80,15 +80,15 @@ Upgrade the Adapter first. Back up the SQLite database, encryption key and KORea
 - **Sync Shelves** compares the previous successful inventory with the Adapter index. It can skip a full local scan for up to one day when the server snapshot is at most three minutes old. Use **Force Full Sync** for a live recheck. Auto shelf sync on wake defers bulk downloads at or below 15% battery when the reader reports that it is unplugged.
 - **Retry Failed Downloads** can resume an interrupted transfer from the saved prefix. The Adapter rereads the upstream file and sends the remaining bytes. On Android with a paired Adapter, progress includes saved bytes and the average MiB/s counts only the current transfer. The reader shows a separate SHA-256 verification step before accepting the file. Leave room for a second temporary copy. Downloads remain sequential.
 - For long original filenames, Shelf Sync shortens the stem at a UTF-8 boundary and includes the book ID and extension within 200 bytes so Android can rename the temporary files.
-- **Sync Center → Library Repair** checks selected shelves, reports usage and missing or altered files and lists identical copies by count. A repair downloads a new copy after confirmation. Previously downloaded files without a saved checksum have limited verification.
-- **Book Updates** keeps the original file. Detection uses the primary file ID, size and optional upstream hash or modification field. An in-place replacement of identical size can be missed if no revision is available. For managed EPUBs, close both books and use **Copy reading data** before opening the new copy. Copying requires a matching position, text and CFI for all saved anchors and no destination sidecar. **Restore original** switches the mapping back and keeps both files.
+- **Settings → Shelf Sync → Library Repair & Storage** checks selected shelves, reports usage and missing or altered files and lists identical copies by count. A repair downloads a new copy after confirmation. Previously downloaded files without a saved checksum have limited verification.
+- **Settings → Shelf Sync → Book Updates** keeps the original file. Detection uses the primary file ID, size and optional upstream hash or modification field. An in-place replacement of identical size can be missed if no revision is available. For managed EPUBs, close both books and use **Copy reading data** before opening the new copy. Copying requires a matching position, text and CFI for all saved anchors and no destination sidecar. **Restore original** switches the mapping back and keeps both files.
 - **Devices** shows the last reported inventory and queue counts per reader. **Sync Pending** polls upload receipts for confirmed delivery. The last connection result is a snapshot.
 
 #### Pairing
 
 1. Sign in to the Adapter at `/api/grimmlink/v2/local/metadata` and connect the background account once. Open **Devices** and generate a six-digit pairing code. If the browser signed in automatically, confirm the account before pairing or revoking a device.
 2. In KOReader open **GrimmLink → Settings → Connection → Pair Device**. Enter the trusted Adapter address and code within five minutes. A bare IPv4 address uses HTTP port 8085. Prefer HTTPS. Only use HTTP on a trusted private LAN or Tailscale connection.
-3. Check **My Shelves** after switching accounts. Use **Test Connection** to see the Adapter response and the last background Grimmory check independently. In **Auto** mode, only approve a Remote URL belonging to the same Adapter.
+3. Check **Sync Center → My Shelves** after switching accounts. Use **Sync Center → Test Connection** to see the Adapter response and the last background Grimmory check independently. In **Auto** mode, only approve a Remote URL belonging to the same Adapter.
 
 A paired reader can reach the Adapter even during a Grimmory outage. Shelf and Continue Reading caches show their age. Use **Force Full Sync** to fetch a fresh shelf. Book files still download one at a time. Cleanup and manual conflict decisions require live data.
 
@@ -96,9 +96,18 @@ The Adapter retries queued positions, ratings, bookmarks and annotations in the 
 
 ### Library and reader menus
 
-The library menu contains **Sync Shelves**, **Preview Changes**, **Continue Reading**, **My Shelves**, **Sync Center** and **Settings**. Inside a book, use **Sync Reading Progress**, **Progress History**, **Reading Status**, **Notes & Bookmarks**, **Continue Reading** and **Sync Center**. Settings are also accessible through Sync Center.
+| Where | Main actions |
+|---|---|
+| Library | **Sync Shelves**, **Continue Reading**, **Sync Center**, **Settings** |
+| Open book | **Sync Reading Progress**, **This Book**, **Sync Center**, **Settings** |
 
-Select multiple regular and Magic Shelves in **My Shelves**. Tap **Count** to check the unique total without changing your saved selection. Saving a nonempty selection enables Shelf Sync without starting downloads. The first regular shelf is the target when you explicitly add a book. A Magic Shelf is read-only. If unavailable, it stays selected and cleanup pauses. Shared titles download once, one book at a time. A changed primary file gets a new destination so the old copy remains intact.
+The first library action is **Connect to GrimmLink** until you configure an account. When Shelf Sync is off or no shelf is selected, it opens **My Shelves**. To send data without checking shelves, use **Sync Center → Sync Pending**. **Test Connection** includes diagnostics. The five existing gesture and SimpleUI actions retain their identifiers.
+
+**Sync Reading Progress** checks the remote position and lets you review differences. **This Book → Send Current Progress** saves the current position and runs the pending queue when offline queuing is enabled. A paused conflict opens review first. **This Book** also contains progress history, completion, reading status, notes, bookmarks and re-matching. In the library, long-press a file and choose **GrimmLink…** for tracking, matching or debugging. Some History views have their own menu. Use Library if this option is absent.
+
+**Settings** groups Connection, Shelf Sync, Progress & Tracking, Backup & Updates, and Advanced. Under **Progress & Tracking**, you can change automatic checks on open and sends on close, configure metadata types, and set network behavior. Under **Advanced**, you can enable the plugin, change tab visibility, inspect diagnostics and run maintenance. Paired readers can switch accounts or revoke access under **Connection → Change or Revoke Device**.
+
+Select multiple regular and Magic Shelves in **Sync Center → My Shelves**. Tap **Count** to check the unique total without changing your saved selection. Saving a nonempty selection enables Shelf Sync without starting downloads. The first regular shelf is the target when you explicitly add a book. A Magic Shelf is read-only. If unavailable, it stays selected and cleanup pauses. Shared titles download once, one book at a time. A changed primary file gets a new destination so the old copy remains intact.
 
 After the first successful sync, Adapter 0.5 can send only changes. **Settings → Shelf Sync → Force Full Sync** bypasses the stored revision. A full list still reuses tracked files. **Sync Center → View Issues** shows the last shelf errors.
 
@@ -106,7 +115,7 @@ Local copies are kept by default. With two-way deletion enabled, an explicit rev
 
 ### Continue Reading (3.3 and later)
 
-Open **GrimmLink → Continue Reading** or **Sync Center → Continue Reading**, or assign **GrimmLink Continue Reading** to a gesture or SimpleUI button. Adapter 0.4 reads the 20 most recent eligible books from Grimmory. Five titles appear per page. The last successful list is saved per account and server settings.
+Open **GrimmLink → Continue Reading** in the library or **Sync Center → Continue Reading** inside a book, or assign **GrimmLink Continue Reading** to a gesture or SimpleUI button. Adapter 0.4 reads the 20 most recent eligible books from Grimmory. Five titles appear per page. The last successful list is saved per account and server settings.
 
 Select a title to verify the current primary file against local copies. First verification requires the Adapter's read-only hash lookup. **Open Book** uses KOReader's regular open flow, including your auto-pull setting and conflict review. For the current book, choose **Sync Reading Progress**. When offline, the plugin can open previously verified files that still match the saved hash.
 
@@ -114,15 +123,21 @@ For a missing book, choose **Check Shelf Sync**. If necessary, confirm **Add to 
 
 ### Sync Center (3.2 and later)
 
-Open **GrimmLink → Sync Center** or assign **GrimmLink Sync Center** to a gesture. Opening the center reads local counters and the last queue and shelf results. The route reflects the plugin's last connection choice. **Sync All** first checks pending positions, sessions and metadata, then checks the selected shelves. The dialog shows the current step and ignores repeat taps. **Stop sync** during the queue stage stops after the current request. Pending items stay on the device until confirmed. Paused conflicts still need manual review.
+Open **GrimmLink → Sync Center** or assign **GrimmLink Sync Center** to a gesture. Opening the center reads local counters and the last queue and shelf results. The route reflects the last connection check. **Refresh** reloads local counters. **Test Connection** requests fresh Adapter status. The local queue and Adapter conflicts are separate. An HTTP 202 receipt means the Adapter accepted a request and Grimmory confirmation is pending. **Sync All** first checks pending positions, sessions and metadata, then checks the selected shelves. The dialog shows the current step and ignores repeat taps. **Stop sync** during the queue stage stops after the current request. Pending items stay on the device until confirmed. Paused conflicts still need manual review.
 
 Use **Preview Changes** for the selected shelves. **View changes** lists planned downloads, estimated size, mapping updates, possible local removals and queued shelf removals. **Cancel** leaves files, mappings and the removal queue alone. **Verify and Sync** reads the shelf again and requests another review if the plan has changed. Downloads run one at a time.
 
-With a tracked book open, choose **Progress History**. Up to 25 recent local positions per book are available offline. **Load Adapter History** requests successful uploads recorded since Adapter 0.3. EPUB restoration needs a KOReader XPointer. Select a position and confirm **Restore**. The plugin saves your current place first and jumps locally. Auto-push on close still applies. A paused upload remains paused until reviewed.
+With a tracked book open, choose **This Book → Progress History**. Up to 25 recent local positions per book are available offline. **Load Adapter History** requests successful uploads recorded since Adapter 0.3. EPUB restoration needs a KOReader XPointer. Select a position and confirm **Restore**. The plugin saves your current place first and jumps locally. Auto-push on close still applies. A paused upload remains paused until reviewed.
 
 Adapter 0.3 also shows recent progress upload results at `/api/grimmlink/v2/local/metadata#devices`. The timestamps reflect requests received by the Adapter. They do not indicate current connectivity.
 
 ### 📍 Reading Progress Sync
+
+With an Adapter advertising `readerRecoveryV1`, manual sync can retry a failed receipt after the underlying issue is fixed. Background polling never retries a terminal failure by itself. A newer upload for the same book and type prevents a stale retry. A reviewed position is acknowledged on the next progress sync for that pairing. Older conflicts without a receipt require separate review.
+
+If you turn a page or edit a note while waiting for an acknowledgement, the newer revision stays queued for the next sync. The earlier response does not mark that revision as sent.
+
+Verified downloads remain sequential. With debug logging enabled, look for `GrimmLink verified download` to compare lookup, route selection, transfer including incoming file writes, verification and copy, and final rename times in milliseconds. Transfer times depend on Wi-Fi and storage. The checksum is still required before publication.
 
 Since 3.1, a conflicting upload is paused in SQLite. Other books continue syncing. Open the book and choose **Sync Reading Progress** to review it. **Keep Local** asks for confirmation before sending. **Use Remote** clears the pause after a successful jump. **Decide Later** keeps the pause across closing, reconnecting and restarting. If the remote position was removed, a manual pull lets you discard the paused upload and resume future syncs. Clearing ordinary pending uploads preserves paused items.
 
@@ -181,7 +196,7 @@ GrimmLink copies [the shelf icon](grimmlink.koplugin/icons/GrimmLink_Shelf_Sync.
 
 Bring selected Grimmory shelves into KOReader.
 
-Adapter V2 supports regular shelves and adds read-only Magic Shelves in 0.5. In 3.1, **Test Connection** and **Shelf Sync** detect available features for the active route and account. Magic Shelf controls are disabled when the Adapter reports them unavailable. **Test Connection with Diagnostics** reports snapshot and progress revision support.
+Adapter V2 supports regular shelves and adds read-only Magic Shelves in 0.5. In 3.1, **Test Connection** and **Shelf Sync** detect available features for the active route and account. Magic Shelf controls are disabled when the Adapter reports them unavailable. **Sync Center → Test Connection** runs the diagnostic check for the current login mode.
 
 | Shelf Feature | Status |
 |---|---:|
@@ -209,7 +224,7 @@ the file. Interrupted downloads are discarded and can be retried.
 
 Plugin 3.1 uses one Adapter 0.2 snapshot for all pages of a regular shelf. If the snapshot expires or a page is invalid, the plugin stops before applying changes. Run Shelf Sync again to get a new snapshot. Older V2 servers retain the overlapping-page checks. A separate membership check precedes cleanup when local removals are pending.
 
-Use **Retry Failed Downloads** after a failed download or from **Settings → Shelf Sync**. The plugin stores failed book IDs per server configuration, account and shelf. A retry loads the current shelf, uses current file details and checks storage again. It skips books already available or no longer on the shelf. Retrying never runs the shelf removal queue or local cleanup.
+Use **Sync Center → Retry Failed Downloads** when the selected shelf has failed downloads. The plugin stores failed book IDs per server configuration, account and shelf. A retry loads the current shelf, uses current file details and checks storage again. It skips books already available or no longer on the shelf. Retrying never runs the shelf removal queue or local cleanup.
 
 If a manual Shelf Sync encounters errors, its completion dialog stays open and
 offers **View issues**. The list shows each affected book and a short next step;
@@ -261,30 +276,31 @@ Pending items can be retried later when the device reconnects.
 
 ### 📝 Metadata Sync
 
-GrimmLink includes a metadata sync layer for richer reading data.
+Enable **Settings → Progress & Tracking → Metadata** and select ratings,
+highlights with notes, or bookmarks. With a book open, use **GrimmLink →
+This Book → Notes & Bookmarks**. Preview the current book, use **Sync Metadata
+Now** to send pending changes, or **Pull Remote Metadata** to fetch changes.
+**Pull Web Bookmarks** limits the pull to bookmarks. Pending counts include
+items accepted by the Adapter until delivery is confirmed.
 
-Supported metadata areas:
-
-Metadata sync keeps PDF page numbers and EPUB locations in their respective
-formats. If an item cannot be applied locally, it remains available to retry.
-Disabling a metadata type defers its incoming items until that type is enabled.
-Remote bookmark and annotation deletions are applied when their local identity
-can be matched; the current book uses KOReader's bookmark removal API.
-Pulled EPUB bookmarks are added to the open reader's live annotation list, so
-they appear immediately without reopening the book. Grimmory CFI locations are
-converted to KOReader XPointers before application; a failed conversion stays
-pending for retry rather than creating a bookmark at the wrong position.
-
-- ⭐ ratings
-- ✍️ annotations
-- 🔖 bookmarks
-
-Metadata sync can be enabled separately from core progress and shelf sync.
-`Pull Remote Metadata Now` resolves the open/current book, applies supported
-items without duplicating local annotations or bookmarks, and reports why any
-unsupported or disabled items were skipped. Manual pulls run in the background
-and show connecting, receiving, and applying stages so slow network requests do
-not block the KOReader interface.
+- KOReader's five stars map to ten points in Grimmory. GrimmLink preserves
+  an exact ten-point score while the corresponding star rating stays unchanged.
+- Notes edited after delivery update the existing item. A pending local edit
+  defers incoming changes to that item. Incoming items for disabled types wait
+  until the type is enabled again.
+- EPUB bookmarks retain their native XPointer. The Adapter converts between
+  XPointer and CFI. Single-page PDF highlights retain their selection boxes.
+  A highlight without usable geometry may appear as a note at the page.
+- Grimmory displays highlights as bookmarks with a title, note and supported
+  color. Its bookmark API can reject two entries at the same location.
+  When an older paired Adapter echoes a new bookmark without its note or
+  color, the plugin retries the missing details. The updated Adapter handles
+  both calls itself and stores ratings on Grimmory's ten-point scale.
+- Manual metadata sync checks for confirmation up to four times after the
+  first request. If the Adapter is still working, the edits stay queued for
+  the next sync.
+- A confirmed remote deletion removes the matching local entry. Removing an
+  item locally does not instruct Grimmory to delete a bookmark automatically.
 
 ---
 
@@ -380,11 +396,11 @@ KOReader → Tools / Plugins → GrimmLink
 
 ## ⚙️ Configuration
 
-Open the GrimmLink settings menu and configure the connection to your GrimmLink Adapter V2 server.
+Open **GrimmLink → Settings → Connection**. Choose **Pair Device** to use an Adapter pairing code without a KOSync login. For a KOSync account, use **KOSync Login**.
 
 > 🔗 Deploy Adapter V2 and connect its Metadata setup to the same Grimmory account you use for KOReader. On first plugin authentication, the Adapter verifies the KOSync key and links that matching account automatically.
 
-### 🔐 Required settings
+### 🔐 KOSync login settings
 
 | Setting | Description |
 |---|---|
@@ -423,10 +439,19 @@ Pull Progress and the Shelf Sync worker also save recent request results to
 sign-in status, and HTTP status. PDF jumps record the target and visible page.
 The reports omit server URLs, book identifiers, and response bodies.
 
+The development build filters credential fields, reader proofs, pairing codes
+and URLs before writing console messages or saved diagnostics. Review older
+logs before sharing them. Existing files are unchanged by the upgrade.
+
+Paired metadata pulls use the reader transport directly. A book ID or hash is
+required. A file ID scopes the cursor within that book. Legacy sessions still
+support background pulls. A queued upload remains pending until the Adapter
+confirms delivery through its receipt.
+
 When Auto pull on open is enabled, GrimmLink checks remote progress by content
 hash each time a tracked book opens while online.
 A newer or conflicting remote position opens the progress dialog.
-From the reader menu, **Pull Remote Progress** shows a waiting message and
+From the reader menu, **Sync Reading Progress** shows a waiting message and
 offers the remote position when it differs, including when the local position
 is newer. For PDFs, **Use Remote** jumps to the exact saved page. Pulls for
 the same open book share an active request. If a request
@@ -575,7 +600,8 @@ grimmlink.koplugin/
 ├── main.lua                               # KOReader plugin entry point
 ├── _meta.lua                              # KOReader plugin metadata
 ├── plugin_version.lua                     # Version/build metadata
-├── grimmlink_api_client.lua               # Grimmory API client
+├── grimmlink_api_client.lua               # GrimmLink Adapter API client
+├── grimmlink_log_privacy.lua              # Shared console and report filters
 ├── grimmlink_connection_controller.lua    # Connection setup and tests
 ├── grimmlink_constants.lua                # Defaults and shared constants
 ├── grimmlink_database.lua                 # Local SQLite storage and queues
@@ -626,6 +652,9 @@ test/updater_spec.lua
 ```
 
 ### 📱 Real-device testing checklist
+
+Use the [joint release checklist](https://github.com/0xstillb/grimmlink-adapter/blob/main/docs/RELEASE_CHECKLIST.md)
+to verify the Adapter image and plugin ZIP together.
 
 Before tagging a stable release, test on at least one real KOReader device:
 

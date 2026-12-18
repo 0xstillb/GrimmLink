@@ -58,6 +58,26 @@ describe("paired reader 4.0",function()
         api.reader_route.key="changed"
         assert.is_nil((Route.choose(api)))
     end)
+    it("recovers from offline via a verified remote and returns to LAN after wake",function()
+        local reachable
+        local api={reader_route={key="k",lan="https://lan",remote="https://tail",id="device"},
+            route_nonce=function() return "n" end,device_token="grant",_apiPath=function(_,p) return p end,
+            parseJSON=function() return {features={},connected=true,deviceId="device"} end}
+        api._performRequest=function(_,url,verb)
+            assert.are.equal("GET",verb)
+            if url~=reachable then return {success=false} end
+            return {success=true,response={message="ok",signature=sha.hmac(nil,sha.sha256("grant"),"reply:n:ok")}}
+        end
+        assert.is_nil((Route.choose(api)))
+        reachable="https://tail"
+        assert.are.equal(reachable,(Route.choose(api,true)))
+        assert.is_nil(api.route_retry)
+        reachable="https://lan"
+        api.route_result=nil
+        assert.are.equal(reachable,(Route.choose(api)))
+        assert.are.equal("local",api.route_result.source)
+    end)
+
     it("polls receipts on retries but sends changed items",function()
         local db={}
         function db:getPluginSetting(k) return self[k] end
@@ -75,12 +95,73 @@ describe("paired reader 4.0",function()
         end
         assert.are.same({"POST","GET","POST"},calls)
     end)
+    it("resumes a receipt with a fresh API instance after KOReader exits offline",function()
+        local store,requests={},{}
+        local function reopen()
+            local db={}
+            function db:getPluginSetting(k) return store[k] end
+            function db:savePluginSetting(k,v) store[k]=v return true end
+            function db:deletePluginSetting(k) store[k]=nil end
+            return {receipt_db=db,reader_route={id="device"},_apiPath=function(_,p) return p end,
+                request=function(_,verb)
+                    requests[#requests+1]=verb
+                    if #requests==1 then return true,202,{receipt=string.rep("b",64)} end
+                    if #requests==2 then return false,nil,"timeout" end
+                    return true,200,{nativeSync={status="synced"}}
+                end}
+        end
+        local body={operationId="stable",position={page=12}}
+        for _=1,3 do Delivery.send(reopen(),"PUT","/progress",body,true) end
+        assert.are.same({"PUT","GET","GET"},requests)
+        assert.is_nil(next(store))
+    end)
+    it("retries a failed receipt once per manual run and persists scoped review acknowledgements",function()
+        local db={}
+        function db:getPluginSetting(k) return self[k] end
+        function db:savePluginSetting(k,v) self[k]=v return true end
+        function db:deletePluginSetting(k) self[k]=nil return true end
+        local op=string.rep("a",64)
+        local api={receipt_db=db,reader_route={id="d"},_apiPath=function(_,p) return p end}
+        local requests={}
+        function api:request(verb,path)
+            requests[#requests+1]=path
+            if path=="/upload" or path:match("/retry$") then return true,202,{receipt=op,status="queued"} end
+            if path:match("/resolve$") then return self.online, self.online and 200 or 503, {status="resolved",receipt=op} end
+            return false,409,{status="failed",receipt=op}
+        end
+        local function submit(manual)
+            local _,code=Delivery.send(api,"PUT","/upload",{page=9},true,manual)
+            return code
+        end
+        assert.are.equal(202,submit())
+        assert.are.equal(409,submit())
+        local run={}
+        assert.are.equal(202,submit(run))
+        assert.are.equal(409,submit(run))
+        assert.are.equal("/device/receipts/"..op.."/retry",requests[4])
+        Delivery.rememberConflict(api,"book",{receipt=op})
+        Delivery.reviewed(api,"different")
+        Delivery.flushReviews(api)
+        assert.are.equal(5,#requests)
+        Delivery.reviewed(api,"book")
+        Delivery.flushReviews(api)
+        api.reader_route.id="other"
+        Delivery.flushReviews(api)
+        assert.are.equal(6,#requests)
+        api.online=true
+        api.reader_route.id="d"
+        Delivery.flushReviews(api)
+        Delivery.flushReviews(api)
+        assert.are.equal(7,#requests)
+        assert.are.equal("/device/receipts/"..op.."/resolve",requests[7])
+    end)
     it("resumes missing bytes and refuses an altered prefix",function()
         local tmp=os.tmpname()
         os.remove(tmp)
         local api={device_token="test",reader_route={id="d"},_apiPath=function(_,p) return p end}
+        local metrics={now=function() return 10 end,elapsed=function(t) return 13-t end}
         local function run(send)
-            return Download.fetch(api,"http://adapter","/books/1/content?hash=verified",tmp,30,{},send)
+            return Download.fetch(api,"http://adapter","/books/1/content?hash=verified",tmp,30,{_metrics=metrics},send)
         end
         local function partial(req)
             req.sink("abc")
@@ -98,6 +179,7 @@ describe("paired reader 4.0",function()
         assert.is_nil(io.open(tmp))
         assert.is_false((run(partial)))
         assert.is_true((run(finish(sha.sha256("abcdef")))))
+        assert.are.same({3,3,3},{metrics.transfer_ms,metrics.verify_copy_ms,metrics.offset})
         local f=assert(io.open(tmp,"rb"))
         assert.are.equal("abcdef",f:read("*a"))
         f:close()

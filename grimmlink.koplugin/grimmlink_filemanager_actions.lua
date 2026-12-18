@@ -35,50 +35,16 @@ function Grimmlink:resolveBookContextByPath(file_path)
 end
 
 function Grimmlink:syncThisBookFromPath(file_path)
-    if self.progress_sync and type(self.progress_sync.syncThisBookFromPath) == "function" then
-        return self.progress_sync:syncThisBookFromPath(self, file_path)
-    end
-
-    local context = self:resolveBookContextByPath(file_path)
-    if not context then
-        self:showMessage(_("No file selected"), 3)
-        return
-    end
-    if not self:isTrackingEnabled(context.file_hash, context.file_path) then
-        self:showTrackingDisabledMessage()
-        return
-    end
-
-    if self.current_session and self.current_session.file_path == context.file_path then
-        local snapshot = self:getCurrentProgressSnapshot(
-            self.current_session.file_hash,
-            self.current_session.file_path,
-            self.current_session.book_id,
-            self.current_session.book_file_id
-        )
-        self:pushProgressSnapshot(snapshot, "manual", false)
-        self:syncPendingNow(false, { progress_limit = 20, session_limit = 50 })
-    else
-        self:showMessage(_("Open the book to sync progress"), 3)
-    end
+    local sync = self.progress_sync or deps.ProgressSync
+    if not sync then return self:showMessage(_("Progress sync unavailable"), 3) end
+    return sync:syncThisBookFromPath(self, file_path)
 end
 
 function Grimmlink:pullRemoteProgressFromPath(file_path)
-    if self.progress_sync and type(self.progress_sync.pullRemoteProgressFromPath) == "function" then
-        return self.progress_sync:pullRemoteProgressFromPath(self, file_path)
-    end
-
-    if not self.current_session or self.current_session.file_path ~= file_path then
-        self:showMessage(_("Open the book first to pull progress"), 3)
-        return
-    end
-    if not self:isTrackingEnabled(self.current_session.file_hash, self.current_session.file_path) then
-        self:showTrackingDisabledMessage()
-        return
-    end
-    self:manualPullProgress()
+    local sync = self.progress_sync or deps.ProgressSync
+    if not sync then return self:showMessage(_("Progress sync unavailable"), 3) end
+    return sync:pullRemoteProgressFromPath(self, file_path)
 end
-
 function Grimmlink:toggleTrackingByPath(file_path)
     local context = self:resolveBookContextByPath(file_path)
     if not context then
@@ -147,168 +113,56 @@ function Grimmlink:showBookDebugInfoByPath(file_path)
 end
 
 function Grimmlink:buildFileManagerActionItems(path_resolver)
-    if self.menu_actions and type(self.menu_actions.buildFileManagerActionItems) == "function" then
-        return self.menu_actions:buildFileManagerActionItems(self, path_resolver)
-    end
-
-    local resolve = path_resolver
-    local function filePath()
-        if type(resolve) == "function" then
-            local ok, value = pcall(resolve)
-            if ok and value and value ~= "" then
-                return tostring(value)
-            end
-        end
-        return nil
-    end
-
-    return {
-        {
-            text = _("GrimmLink: Sync This Book"),
-            callback = function()
-                local file_path = filePath()
-                if not file_path then
-                    self:showMessage(_("Long-press on a book file first"), 3)
-                    return
-                end
-                self:syncThisBookFromPath(file_path)
-            end,
-        },
-        {
-            text = _("GrimmLink: Toggle Tracking"),
-            callback = function()
-                local file_path = filePath()
-                if not file_path then
-                    self:showMessage(_("Long-press on a book file first"), 3)
-                    return
-                end
-                self:toggleTrackingByPath(file_path)
-            end,
-        },
-        {
-            text = _("GrimmLink: Match Book"),
-            callback = function()
-                local file_path = filePath()
-                if not file_path then
-                    self:showMessage(_("Long-press on a book file first"), 3)
-                    return
-                end
-                self:matchBookByPath(file_path)
-            end,
-        },
-        {
-            text = _("GrimmLink: Show Debug Info"),
-            callback = function()
-                local file_path = filePath()
-                if not file_path then
-                    self:showMessage(_("Long-press on a book file first"), 3)
-                    return
-                end
-                self:showBookDebugInfoByPath(file_path)
-            end,
-        },
-    }
+    local actions = self.menu_actions or deps.MenuActions
+    return actions and actions:buildFileManagerActionItems(self, path_resolver) or {}
 end
 
 function Grimmlink:registerFileManagerHoldActions()
     local function resolvePathFromValue(value)
-        if type(value) == "string" and value ~= "" then
-            return value
-        end
+        if type(value) == "string" and value ~= "" then return value end
         if type(value) == "table" then
-            local candidates = {
-                value.path,
-                value.file,
-                value.filepath,
-                value.selected_file,
-                value.selected_path,
-            }
-            for _, candidate in ipairs(candidates) do
-                if candidate and candidate ~= "" then
-                    return tostring(candidate)
-                end
+            for _, key in ipairs({ "path", "file", "filepath", "selected_file", "selected_path" }) do
+                local candidate = value[key]
+                if type(candidate) == "string" and candidate ~= "" then return candidate end
             end
         end
-        return nil
     end
 
     local function registerViaFileDialogButtons()
-        local fm = nil
-        local fm_candidates = {
-            self and self.ui,
-            FileManager and FileManager.instance,
-        }
-        for _, candidate in ipairs(fm_candidates) do
-            if type(candidate) == "table" and type(candidate.addFileDialogButtons) == "function" then
-                fm = candidate
-                break
-            end
+        local fm = self.ui
+        if not fm or type(fm.addFileDialogButtons) ~= "function" then
+            fm = FileManager and FileManager.instance
         end
-        if not fm then
-            return false
-        end
+        if not fm or type(fm.addFileDialogButtons) ~= "function" then return false end
 
-        local function closeFileDialogSafe()
-            local dialog = fm.file_dialog
-            if dialog then
-                pcall(function()
+        local function showActions(path, close_dialog)
+            if type(close_dialog) == "function" then
+                close_dialog()
+            else
+                local dialog = fm.file_chooser and fm.file_chooser.file_dialog or fm.file_dialog
+                if dialog then UIManager:close(dialog) end
+            end
+            local dialog
+            local rows = {}
+            for _, item in ipairs(self:buildFileManagerActionItems(function() return path end)) do
+                rows[#rows + 1] = {{ text = item.short_text, callback = function()
                     UIManager:close(dialog)
-                end)
+                    item.callback()
+                end }}
+            end
+            rows[#rows + 1] = {{ text = _("Cancel"), callback = function() UIManager:close(dialog) end }}
+            dialog = deps.ButtonDialog:new{ title = path:match("[^/]+$") or path, buttons = rows }
+            UIManager:show(dialog)
+        end
+
+        local function row(file, is_file, _book_props, close_dialog)
+            if not is_file or not self.enabled then return end
+            local path = resolvePathFromValue(file)
+            if path then
+                return {{ text = _("GrimmLink…"), callback = function() showActions(path, close_dialog) end }}
             end
         end
-
-        local function wrapAction(action_item)
-            if type(action_item) ~= "table" then
-                return nil
-            end
-            return {
-                text = action_item.text,
-                callback = function()
-                    closeFileDialogSafe()
-                    if type(action_item.callback) == "function" then
-                        action_item.callback()
-                    end
-                end,
-            }
-        end
-
-        local function buildRows(file_path)
-            local action_items = self:buildFileManagerActionItems(function()
-                return file_path
-            end)
-            return {
-                {}, -- separator between KOReader default actions and GrimmLink actions
-                {
-                    wrapAction(action_items[1]),
-                    wrapAction(action_items[2]),
-                    wrapAction(action_items[3]),
-                },
-                {
-                    wrapAction(action_items[4]),
-                    wrapAction(action_items[5]),
-                },
-            }
-        end
-
-        local function rowAt(index)
-            return function(file, is_file, _book_props)
-                if not is_file then
-                    return nil
-                end
-                local file_path = resolvePathFromValue(file)
-                if not file_path then
-                    return nil
-                end
-                local rows = buildRows(file_path)
-                return rows[index]
-            end
-        end
-
-        local ok, err = pcall(function()
-            fm:addFileDialogButtons("grimmlink_file_dialog_separator", rowAt(1))
-            fm:addFileDialogButtons("grimmlink_file_dialog_primary", rowAt(2))
-            fm:addFileDialogButtons("grimmlink_file_dialog_secondary", rowAt(3))
-        end)
+        local ok, err = pcall(fm.addFileDialogButtons, fm, "grimmlink_file_dialog_primary", row)
         if not ok then
             self:logWarn("GrimmLink: failed to register FileManager file-dialog actions:", tostring(err))
             return false
@@ -326,27 +180,17 @@ function Grimmlink:registerFileManagerHoldActions()
         self:logDbg("GrimmLink: FileManager hold actions unavailable")
         return false
     end
+    FileManagerMenu.__grimmlink_hold_owner = self
     if FileManagerMenu.__grimmlink_hold_actions_patched then
         return true
     end
 
     local function resolvePathFromMenu(menu_self)
-        local candidates = {
-            menu_self and menu_self.selected_file,
-            menu_self and menu_self.selected_path,
-            menu_self and menu_self.file,
-            menu_self and menu_self.filepath,
-            menu_self and menu_self.path,
-        }
-        for _, value in ipairs(candidates) do
-            local resolved = resolvePathFromValue(value)
-            if resolved then
-                return resolved
-            end
+        for _, key in ipairs({ "selected_file", "selected_path", "file", "filepath", "path" }) do
+            local resolved = resolvePathFromValue(menu_self[key])
+            if resolved then return resolved end
         end
-        return nil
     end
-
     local orig_set_update_item_table = FileManagerMenu.setUpdateItemTable
     FileManagerMenu.setUpdateItemTable = function(menu_self)
         if type(orig_set_update_item_table) == "function" then
@@ -359,15 +203,19 @@ function Grimmlink:registerFileManagerHoldActions()
         if type(menu_self.pathhold_menu_table) ~= "table" then
             return
         end
-        local resolved_path = resolvePathFromMenu(menu_self)
-        if not resolved_path then
-            return
+        local items = menu_self.pathhold_menu_table
+        for i = #items, 1, -1 do
+            if type(items[i]) == "table" and items[i]._grimmlink_hold_action then table.remove(items, i) end
         end
-        local grimmlink_items = self:buildFileManagerActionItems(function()
+        local owner = menu_self.__grimmlink_owner or FileManagerMenu.__grimmlink_hold_owner
+        local resolved_path = resolvePathFromMenu(menu_self)
+        if not resolved_path or not owner.enabled then return end
+        local grimmlink_items = owner:buildFileManagerActionItems(function()
             return resolved_path
         end)
         for _, item in ipairs(grimmlink_items) do
-            menu_self.pathhold_menu_table[#menu_self.pathhold_menu_table + 1] = item
+            item._grimmlink_hold_action = true
+            items[#items + 1] = item
         end
     end
 

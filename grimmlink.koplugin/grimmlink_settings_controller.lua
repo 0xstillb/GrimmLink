@@ -2,7 +2,6 @@ local M = {}
 
 function M.install(Grimmlink, deps)
     deps = deps or {}
-    local ButtonDialog = deps.ButtonDialog
     local ConfirmBox = deps.ConfirmBox
     local DataStorage = deps.DataStorage
     local InputDialog = deps.InputDialog
@@ -12,8 +11,6 @@ function M.install(Grimmlink, deps)
     local T = deps.T
     local DEFAULTS = deps.DEFAULTS
     local E_READER_FRIENDLY_PRESET = deps.E_READER_FRIENDLY_PRESET
-    local DIR_PICKER_MAX_SCAN_ENTRIES = deps.DIR_PICKER_MAX_SCAN_ENTRIES
-    local DIR_PICKER_MAX_SHOW_DIRS = deps.DIR_PICKER_MAX_SHOW_DIRS
     local joinDirectoryPath = deps.joinDirectoryPath
     local normalizeDeviceIdentityText = deps.normalizeDeviceIdentityText
     local normalizeDirectoryPath = deps.normalizeDirectoryPath
@@ -187,52 +184,6 @@ function Grimmlink:isDirectoryWritable(path)
     return true
 end
 
-function Grimmlink:listChildDirectories(path)
-    local normalized = normalizeDirectoryPath(path)
-    local children = {}
-    local scan_count = 0
-    local truncated = false
-    if not normalized or normalized == "" or not lfs or type(lfs.dir) ~= "function" then
-        return children, truncated
-    end
-
-    local ok_iter, iter_fn, iter_state = pcall(lfs.dir, normalized)
-    if not ok_iter or type(iter_fn) ~= "function" then
-        return children, truncated
-    end
-
-    local ok_scan = pcall(function()
-        for entry in iter_fn, iter_state do
-            scan_count = scan_count + 1
-            if scan_count > DIR_PICKER_MAX_SCAN_ENTRIES then
-                truncated = true
-                break
-            end
-            if entry ~= "." and entry ~= ".." then
-                local child_path = joinDirectoryPath(normalized, entry)
-                if self:isDirectory(child_path) then
-                    children[#children + 1] = {
-                        name = entry,
-                        path = child_path,
-                    }
-                    if #children >= DIR_PICKER_MAX_SHOW_DIRS then
-                        truncated = true
-                        break
-                    end
-                end
-            end
-        end
-    end)
-    if not ok_scan then
-        return {}, false
-    end
-
-    table.sort(children, function(a, b)
-        return safeToString(a.name):lower() < safeToString(b.name):lower()
-    end)
-    return children, truncated
-end
-
 function Grimmlink:getDirectoryPickerStart(start_dir)
     local candidates = {
         normalizeDirectoryPath(start_dir),
@@ -251,99 +202,6 @@ function Grimmlink:getDirectoryPickerStart(start_dir)
         end
     end
     return nil
-end
-
-function Grimmlink:showDirectoryPicker(options)
-    local opts = options or {}
-    if not lfs then
-        self:showMessage(_("Directory picker unavailable on this device"), 3)
-        return
-    end
-
-    local current_dir = self:getDirectoryPickerStart(opts.current_dir or opts.start_dir)
-    if not current_dir then
-        self:showMessage(_("No accessible directories found"), 3)
-        return
-    end
-
-    local dialog
-    local function closePicker()
-        if dialog then
-            pcall(UIManager.close, UIManager, dialog)
-            dialog = nil
-        end
-    end
-
-    local function reopen(next_dir)
-        closePicker()
-        opts.current_dir = next_dir
-        if UIManager and type(UIManager.scheduleIn) == "function" then
-            UIManager:scheduleIn(0.01, function()
-                self:showDirectoryPicker(opts)
-            end)
-        else
-            self:showDirectoryPicker(opts)
-        end
-    end
-
-    local buttons = {}
-    local function addRow(text, callback)
-        buttons[#buttons + 1] = {
-            {
-                text = text,
-                callback = function()
-                    self:invokeSafely("directory picker action", callback)
-                end,
-            },
-        }
-    end
-
-    local title_text = opts.title or _("Select directory")
-    if opts.allow_clear then
-        addRow(opts.clear_label or _("Use default"), function()
-            closePicker()
-            if type(opts.on_select) == "function" then
-                opts.on_select("")
-            end
-        end)
-    end
-
-    addRow(_("Select this folder") .. ": " .. current_dir, function()
-        closePicker()
-        if type(opts.on_select) == "function" then
-            opts.on_select(current_dir)
-        end
-    end)
-
-    if current_dir ~= "/" then
-        addRow(_(".. (Parent folder)"), function()
-            reopen(parentDirectoryPath(current_dir))
-        end)
-    end
-
-    local child_dirs, was_truncated = self:listChildDirectories(current_dir)
-    if #child_dirs == 0 then
-        addRow(_("No subfolders"), function() end)
-    else
-        for _, child in ipairs(child_dirs) do
-            addRow(_("Open folder") .. ": " .. safeToString(child.name), function()
-                reopen(child.path)
-            end)
-        end
-        if was_truncated then
-            addRow(_("More folders exist (showing first results)"), function() end)
-        end
-    end
-
-    addRow(_("Cancel"), function()
-        closePicker()
-    end)
-
-    dialog = ButtonDialog:new{
-        title = title_text,
-        buttons = buttons,
-    }
-    UIManager:show(dialog)
 end
 
 function Grimmlink:showNumberInput(title, current_value, hint, on_save)

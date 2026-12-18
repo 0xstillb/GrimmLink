@@ -58,8 +58,14 @@ function M.fetch(api,endpoint,path,tmp,timeout,opts,send)
         method="GET",redirect=false,sink=sink,_grimmlink_output_path=incoming,
         _grimmlink_prepare_direct=close,_grimmlink_on_direct=function(n) bytes=n end,
         _grimmlink_preserve_partial=true}
+    local metrics=opts._metrics
+    local started=metrics and metrics.now()
     local ok,code,headers=send(req,timeout)
     local closed=close()
+    if metrics then
+        metrics.transfer_ms=metrics.elapsed(started)
+        metrics.offset=offset
+    end
     local n=length(incoming)
     if not ok or type(code)~="number" then
         api.route_result=nil
@@ -86,6 +92,7 @@ function M.fetch(api,endpoint,path,tmp,timeout,opts,send)
     local trailer=tail:read(68)
     tail:close()
     local hash=sha.sha256()
+    local verifying=metrics and metrics.now()
     if api.route_pause and opts.on_verifying then opts.on_verifying(offset+n-68) end
     local dest=io.open(prefix,"ab")
     if not dest then os.remove(incoming) return false,"Cannot write download" end
@@ -100,6 +107,7 @@ function M.fetch(api,endpoint,path,tmp,timeout,opts,send)
         return false,"SHA-256 mismatch. Retry for a fresh copy."
     end
     if not os.rename(prefix,tmp) then return false,"Cannot stage verified file" end
+    if metrics then metrics.verify_copy_ms=metrics.elapsed(verifying) end
     return true,nil,offset+n-68,trailer:sub(5)
 end
 return M

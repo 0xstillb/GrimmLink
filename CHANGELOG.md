@@ -1,5 +1,26 @@
 # Changelog
 
+# [v4.1.0]
+
+- Use the paired reader transport directly for metadata pulls. Require a book ID or hash before login or network access and keep the file ID for cursor scope.
+- Remove unused API aliases, the inactive library-wide metadata scan and obsolete progress helpers. Preserve current-book pulls, queued edits, manual progress and auto pull on open.
+- Apply shared credential and URL masking to console messages, file logs and saved diagnostics. Omit raw HTTP errors and book paths from transfer messages.
+- Retry a paired failed receipt at most once per manual sync with a compatible Adapter. Preserve pending positions on lookup errors. Older acknowledgements cannot roll back a newer page turn, mark a changed note as delivered or advance its pull cursor.
+- Acknowledge reviewed positions by exact device receipt. Retry outstanding acknowledgements after reconnecting.
+- Invalidate cached routes across sleep and network changes. Record elapsed times for verified shelf downloads without logging the book URL.
+
+- Retry missing notes and colors in paired create receipts, poll for confirmation after manual sync and handle JSON nulls when recording imported items in SQLite.
+
+- Keep edited notes and bookmarks in sync, preserve EPUB anchors and single-page PDF highlight boxes, and avoid re-uploading imported items.
+- Keep unconfirmed metadata after network failures. Run manual metadata uploads in the background where supported and distinguish queued receipts from confirmed delivery.
+
+- Reduce the library and reader menus to four primary entries each. Group book-specific actions under This Book, including Send Current Progress. Keep the SimpleUI and gesture identifiers unchanged.
+- Use one native settings hierarchy. Move shelf selection, preview, pending sync and the diagnostic connection test to Sync Center. Show Adapter conflicts separately from local pending counts. Remove duplicate settings, the unused folder picker and inactive placeholder buttons.
+- Build the menu for the active reader or library instance, including books still being matched by hash. Group long-press actions in one GrimmLink dialog and support alternate file path fields.
+- Close reading-status and completion dialogs when selecting or cancelling an action. Report busy shelf operations and failed setting writes.
+- Queue the live reading position once for manual sending when offline queuing is enabled. Keep paused positions for review. Fix translation errors when showing HTTP 202 progress and metadata receipts.
+- Add menu traversal, account switching, queue, file-dialog and cancellation regression tests.
+
 # [v4.0.0]
 
 For paired readers, upgrade to Adapter 1.0.2 before installing this release. Back up the plugin settings and database first.

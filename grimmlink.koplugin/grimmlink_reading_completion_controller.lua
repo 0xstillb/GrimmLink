@@ -445,6 +445,21 @@ function Grimmlink:finishCurrentBookAndSync(options)
     return self:pushReadingCompletionProgress({ context = context })
 end
 
+local function showReadingActions(title, actions)
+    local dialog
+    local rows = {}
+    local function close() UIManager:close(dialog) end
+    for _, action in ipairs(actions) do
+        rows[#rows + 1] = {{ text = action.text, callback = function()
+            close()
+            action.run()
+        end }}
+    end
+    rows[#rows + 1] = {{ text = _("Cancel"), callback = close }}
+    dialog = ButtonDialog:new{ title = title, buttons = rows }
+    UIManager:show(dialog)
+end
+
 function Grimmlink:showReadingCompletionMenu(options)
     options = options or {}
     local context = self:getReadingCompletionContext(options.context)
@@ -452,81 +467,35 @@ function Grimmlink:showReadingCompletionMenu(options)
         self:showMessage(_("No book currently open"), 3)
         return
     end
-
     local read_action = self:getReadingCompletionReadAction()
-    local primary_label = read_action and _("Finish & Sync Now") or _("Sync Completion Now")
-    local buttons = {
-        {
-            {
-                text = primary_label,
-                callback = function()
-                    self:finishCurrentBookAndSync({ context = context })
-                end,
-            },
-        },
-    }
+    local actions = {{
+        text = read_action and _("Finish & Sync Now") or _("Sync Completion Now"),
+        run = function() self:finishCurrentBookAndSync({context = context}) end,
+    }}
     if read_action then
-        buttons[#buttons + 1] = {
-            {
-                text = read_action.label,
-                callback = function()
-                    self:setManualReadStatusForContext(context, read_action.backend, read_action.label)
-                end,
-            },
-        }
+        actions[#actions + 1] = { text = read_action.label, run = function()
+            self:setManualReadStatusForContext(context, read_action.backend, read_action.label)
+        end }
     end
-    buttons[#buttons + 1] = {
-        {
-            text = _("Set Rating"),
-            callback = function()
-                self:showReadingCompletionRatingDialog({ context = context })
-            end,
-        },
-    }
-    buttons[#buttons + 1] = {
-        {
-            text = _("Cancel"),
-            callback = function() end,
-        },
-    }
-
-    UIManager:show(ButtonDialog:new{
-        title = options.title or _("Reading Completion"),
-        buttons = buttons,
-    })
+    actions[#actions + 1] = { text = _("Set Rating"), run = function()
+        self:showReadingCompletionRatingDialog({context = context})
+    end }
+    showReadingActions(options.title or _("Reading Completion"), actions)
 end
 
 function Grimmlink:showManualReadStatusMenu(options)
-    options = options or {}
-    local context = self:getReadingCompletionContext(options.context)
-    local actions = self:buildManualReadStatusActions()
+    local context = self:getReadingCompletionContext(options and options.context)
+    local actions = {}
+    for _, status in ipairs(self:buildManualReadStatusActions()) do
+        actions[#actions + 1] = { text = status.label, run = function()
+            self:setManualReadStatusForContext(context, status.backend, status.label)
+        end }
+    end
     if #actions == 0 then
         self:showMessage(_("Manual reading status is not supported by this backend"), 4)
         return
     end
-
-    local buttons = {}
-    for _, action in ipairs(actions) do
-        buttons[#buttons + 1] = {
-            {
-                text = action.label,
-                callback = function()
-                    self:setManualReadStatusForContext(context, action.backend, action.label)
-                end,
-            },
-        }
-    end
-    buttons[#buttons + 1] = {
-        {
-            text = _("Cancel"),
-            callback = function() end,
-        },
-    }
-
-    UIManager:show(ButtonDialog:new{
-        title = _("Manual Reading Status"),
-        buttons = buttons,
-    })
+    showReadingActions(_("Manual Reading Status"), actions)
 end
 end
 

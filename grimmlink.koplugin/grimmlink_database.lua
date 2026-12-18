@@ -1026,78 +1026,6 @@ function Database:getStaleCacheEntries(limit)
 end
 
 
-function Database:getMetadataPullCandidates(limit)
-    local max_rows = math.max(1, tonumber(limit) or 100)
-    local candidates = {}
-    local seen = {}
-
-    local function addCandidate(entry)
-        if type(entry) ~= "table" then
-            return
-        end
-        local path = entry.file_path or entry.local_path
-        local key = tostring(path or "") .. ":" .. tostring(entry.book_id or "")
-        if key == ":" or seen[key] then
-            return
-        end
-        seen[key] = true
-        candidates[#candidates + 1] = entry
-    end
-
-    local stmt_cache = self.conn and self.conn:prepare([[
-        SELECT file_path, file_hash, book_id, title, author, COALESCE(last_accessed, updated_at, 0) AS sort_key
-        FROM book_cache
-        WHERE file_path IS NOT NULL
-          AND file_path != ''
-          AND (book_id IS NOT NULL OR (file_hash IS NOT NULL AND file_hash != ''))
-        ORDER BY sort_key DESC
-        LIMIT ?
-    ]])
-    if stmt_cache then
-        stmt_cache:bind(max_rows)
-        for _, row in ipairs(allRows(stmt_cache)) do
-            addCandidate({
-                file_path = row[1],
-                file_hash = row[2],
-                book_id = tonumber(row[3]) or row[3],
-                title = row[4],
-                author = row[5],
-                source = "book_cache",
-            })
-        end
-    end
-
-    if #candidates < max_rows then
-        local stmt_shelf = self.conn and self.conn:prepare([[
-            SELECT local_path, book_id, remote_title, remote_author, remote_format, updated_at
-            FROM shelf_sync_map
-            WHERE local_path IS NOT NULL
-              AND local_path != ''
-            ORDER BY updated_at DESC
-            LIMIT ?
-        ]])
-        if stmt_shelf then
-            stmt_shelf:bind(max_rows)
-            for _, row in ipairs(allRows(stmt_shelf)) do
-                addCandidate({
-                    file_path = row[1],
-                    file_hash = nil,
-                    book_id = tonumber(row[2]) or row[2],
-                    title = row[3],
-                    author = row[4],
-                    file_format = row[5],
-                    source = "shelf_sync_map",
-                })
-                if #candidates >= max_rows then
-                    break
-                end
-            end
-        end
-    end
-
-    return candidates
-end
-
 function Database:getStaleCacheCount()
     local stmt = self.conn and self.conn:prepare("SELECT COUNT(*) FROM book_cache")
     if not stmt then
@@ -1191,25 +1119,47 @@ function Database:getPendingProgressCount(paused)
     return value or 0
 end
 
-function Database:deletePendingProgress(id)
-    local stmt = self.conn and self.conn:prepare("DELETE FROM pending_progress WHERE id = ?")
-    if not stmt then
-        return false
-    end
-    stmt:bind(id)
+-- A page turn can replace payload_json while a request is in flight.
+-- Pause that book in place, never restore the snapshot sent by the worker.
+function Database:pausePendingProgress(id, file_hash)
+    local stmt = self.conn and self.conn:prepare(
+        "UPDATE pending_progress SET paused = 1 WHERE id = ? AND file_hash = ? AND kind = 'native'"
+    )
+    if not stmt then return false end
+    stmt:bind(id, file_hash)
     local ok = stmt:step() == SQ3.DONE
     stmt:close()
     return ok
 end
 
-function Database:incrementPendingProgressRetry(id)
-    local stmt = self.conn and self.conn:prepare(
-        "UPDATE pending_progress SET retry_count = retry_count + 1, last_retry_at = ? WHERE id = ?"
-    )
+function Database:deletePendingProgress(id, expected_payload)
+    local sql = "DELETE FROM pending_progress WHERE id = ?"
+    if expected_payload then sql = sql .. " AND payload_json = ? AND paused = 0" end
+    local stmt = self.conn and self.conn:prepare(sql)
     if not stmt then
         return false
     end
-    stmt:bind(nowEpoch(), id)
+    if expected_payload then stmt:bind(id, expected_payload) else stmt:bind(id) end
+    local ok = stmt:step() == SQ3.DONE
+    stmt:close()
+    if ok and expected_payload then
+        local changed = firstRow(self.conn:prepare("SELECT changes()"), function(row)
+            return tonumber(row[1])
+        end)
+        if changed == 0 then return false, "superseded" end
+        if changed ~= 1 then return false end
+    end
+    return ok
+end
+
+function Database:incrementPendingProgressRetry(id, expected_payload)
+    local sql = "UPDATE pending_progress SET retry_count = retry_count + 1, last_retry_at = ? WHERE id = ?"
+    if expected_payload then sql = sql .. " AND payload_json = ? AND paused = 0" end
+    local stmt = self.conn and self.conn:prepare(sql)
+    if not stmt then
+        return false
+    end
+    if expected_payload then stmt:bind(nowEpoch(), id, expected_payload) else stmt:bind(nowEpoch(), id) end
     local ok = stmt:step() == SQ3.DONE
     stmt:close()
     return ok
@@ -1308,32 +1258,54 @@ function Database:upsertPendingMetadataItem(item)
     )
     local ok = stmt:step() == SQ3.DONE
     stmt:close()
+    if ok and item.item_type == "rating" then
+        -- One current rating per book, even when offline edits return to a previous score.
+        local obsolete = self.conn:prepare([[
+            DELETE FROM pending_metadata_items WHERE file_hash = ? AND item_type = 'rating' AND dedupe_key <> ?
+        ]])
+        if not obsolete then return false end
+        obsolete:bind(item.file_hash, item.dedupe_key)
+        ok = obsolete:step() == SQ3.DONE
+        obsolete:close()
+    end
     return ok
 end
 
-function Database:getPendingMetadataItems(limit)
+function Database:getPendingMetadataItems(limit, ratings, annotations, bookmarks)
     local stmt = self.conn and self.conn:prepare(
         [[
             SELECT id, file_hash, book_id, book_file_id, item_type, dedupe_key,
                    payload_json, retry_count, last_retry_at, created_at, updated_at
             FROM pending_metadata_items
-            ORDER BY created_at ASC
+            WHERE item_type IN (?, ?, ?)
+            ORDER BY created_at, id
             LIMIT ?
         ]]
     )
     if not stmt then
         return {}
     end
-    stmt:bind(limit or 100)
+    stmt:bind(ratings ~= false and "rating" or "", annotations ~= false and "annotation" or "",
+        bookmarks ~= false and "bookmark" or "", limit or 100)
     return allRows(stmt, mapPendingMetadataRow)
 end
 
-function Database:deletePendingMetadataItem(id)
-    local stmt = self.conn and self.conn:prepare("DELETE FROM pending_metadata_items WHERE id = ?")
-    if not stmt then
-        return false
-    end
-    stmt:bind(id)
+function Database:pendingMetadataPayload(hash, kind, key)
+    local stmt = self.conn and self.conn:prepare([[
+        SELECT payload_json FROM pending_metadata_items WHERE file_hash = ? AND item_type = ?
+            AND (item_type = 'rating' OR dedupe_key = ?) ORDER BY updated_at DESC, id DESC LIMIT 1
+    ]])
+    if not stmt then return nil end
+    stmt:bind(hash, kind, key)
+    return firstRow(stmt, rowOrNil)
+end
+
+function Database:deletePendingMetadataItem(id, expected_payload)
+    local sql = "DELETE FROM pending_metadata_items WHERE id = ?"
+    if expected_payload then sql = sql .. " AND payload_json = ?" end
+    local stmt = self.conn and self.conn:prepare(sql)
+    if not stmt then return false end
+    if expected_payload then stmt:bind(id, expected_payload) else stmt:bind(id) end
     local ok = stmt:step() == SQ3.DONE
     stmt:close()
     return ok

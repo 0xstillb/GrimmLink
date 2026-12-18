@@ -60,7 +60,7 @@ function Grimmlink:syncPendingNow(silent, opts)
     local api = opts.job and opts.job.api
     local progress_synced, progress_failed = self:syncPendingProgress(true, opts.progress_limit, not silent, api)
     local sessions_synced, sessions_failed = self:syncPendingSessions(true, opts.session_limit, nil, api)
-    local metadata_synced, metadata_failed = self:syncPendingMetadata(true, opts.metadata_limit, nil, api)
+    local metadata_synced, metadata_failed = self:syncPendingMetadata(true, opts.metadata_limit, not silent, api)
 
     if not silent then
         self:showMessage(T(
@@ -88,9 +88,9 @@ function Grimmlink:startPendingSync(options)
     if not self:isOnline() then return self:maybePromptEnableWifiForManualSync() end
     local api, db, session = self.api, self.db, self.current_session
     local server, remote, user, password, grant = self.server_url, self.remote_url, self.username, self.password, self.reader_grant
-    local job = { api = setmetatable({}, {__index=api}) }
+    local job = { api = setmetatable({manual_retries={}}, {__index=api}) }
     self._pending_job, opts.job = job, job
-    local title = all and _("Sync All · 1/2") or _("Sync Pending")
+    local title = opts.metadata_only and _("Metadata Sync") or all and _("Sync All · 1/2") or _("Sync Pending")
     local labels = {
         syncPendingProgress = _("Reading positions"),
         syncPendingSessions = _("Reading sessions"),
@@ -140,13 +140,28 @@ function Grimmlink:startPendingSync(options)
             return ok, data, code
         end)
     end
-    local thread = coroutine.create(function() return self:syncPendingNow(false, opts) end)
+    local thread = coroutine.create(function()
+        if not opts.metadata_only then return self:syncPendingNow(false, opts) end
+        job.stage = "syncPendingMetadata"
+        local synced, failed = 0, 0
+        for attempt = 1, 5 do
+            self._adapter_accepted = 0
+            local done, errors = self:syncPendingMetadata(true, opts.metadata_limit, true, job.api)
+            synced, failed = synced + done, failed + errors
+            if failed > 0 or self._adapter_accepted == 0 or attempt == 5 then break end
+            coroutine.yield("wait_for_metadata")
+        end
+        return T(_("Metadata sync result\nSynced: %1\nQueued on Adapter: %2\nFailed: %3\nPending: %4"),
+            synced, self._adapter_accepted, failed + (opts.queue_failed or 0),
+            safeDbValueCall(self.db, "getPendingMetadataCount", 0))
+    end)
     local function step(...)
         if not current() then return end
         local ok, result = coroutine.resume(thread, ...)
         if not ok then return finish(_("Sync interrupted. Check the pending queue.")) end
         if job.stop then return finish() end
         if coroutine.status(thread) == "dead" then
+            if opts.metadata_only then return finish(result) end
             if not result or not all then return finish() end
             if #(result.step_errors or {}) > 0 then return finish(_("Queue error. Shelf sync skipped.")) end
             if not self:isOnline() then return finish(_("Offline. Shelf sync skipped.")) end
@@ -161,6 +176,15 @@ function Grimmlink:startPendingSync(options)
                 if not current() then return end
                 finish()
                 if not job.stop then self:syncShelfNow(false, {queue_summary=summary}) end
+            end)
+            return
+        end
+        if result == "wait_for_metadata" then
+            paint(_("Waiting for Adapter confirmation…"))
+            UIManager:scheduleIn(2, function()
+                if not current() then return end
+                if job.stop then return finish() end
+                step()
             end)
             return
         end

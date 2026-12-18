@@ -14,22 +14,14 @@ local _ok_ffi, ffi = pcall(require, "ffi")
 if not _ok_ffi then ffi = nil end
 if ffi then pcall(ffi.cdef, "int system(const char *command);") end
 
-local unpack_values = table.unpack or unpack
+local LogPrivacy = require("grimmlink_log_privacy")
 local async_request_sequence = 0
 
 local APIClient = {
     timeout = 25,
-    secure_logs = false,
     debug_logging = false,
     api_prefix = "/api/grimmlink/v2",
 }
-
-local function redact_urls(message)
-    if type(message) ~= "string" then
-        return tostring(message)
-    end
-    return message:gsub("https?://[^%s]+", "[URL REDACTED]")
-end
 
 local function md5(value)
     local ok, sha2 = pcall(require, "ffi/sha2")
@@ -66,7 +58,6 @@ function APIClient:init(server_url, username, password, debug_logging)
     self.username = tostring(username or "")
     self.password = tostring(password or "")
     self.debug_logging = debug_logging == true
-    self.secure_logs = debug_logging == true
 
     if self.server_url:sub(-1) == "/" then
         self.server_url = self.server_url:sub(1, -2)
@@ -100,21 +91,15 @@ function APIClient:_resolveAuthKey()
 end
 
 function APIClient:log(level, ...)
-    local args = { ... }
-    if self.secure_logs then
-        for i = 1, #args do
-            args[i] = redact_urls(args[i])
-        end
-    end
-
+    local message = LogPrivacy.message(...)
     if level == "warn" then
-        logger.warn(unpack_values(args))
+        logger.warn(message)
     elseif level == "err" then
-        logger.err(unpack_values(args))
+        logger.err(message)
     elseif level == "dbg" then
-        if self.debug_logging then logger.dbg(unpack_values(args)) end
+        if self.debug_logging then logger.dbg(message) end
     else
-        logger.info(unpack_values(args))
+        logger.info(message)
     end
 end
 
@@ -197,14 +182,6 @@ local function cloneHeaders(headers)
     return copied
 end
 
-local function summarizeUrlForLogs(url)
-    local text = tostring(url or "")
-    local protocol, host = text:match("^(https?://)([^/%?]+)")
-    if protocol and host then
-        return protocol .. host
-    end
-    return text:gsub("%?.*$", "")
-end
 
 local function performHttp(client, protocol, request, timeout)
     if client.request_transport then return client.request_transport(request, timeout) end
@@ -225,7 +202,7 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
         end
     end
     local url = tostring(base_url or "") .. tostring(path or "")
-    self:log("info", "GrimmLink API:", method, summarizeUrlForLogs(url))
+    self:log("info", "GrimmLink API:", method)
 
     local protocol = url:match("^https://") and https or http
 
@@ -266,7 +243,7 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
     if type(code) ~= "number" then
         if not without_auth then self.route_result=nil end
         local error_message = tostring(code or ok or "connection failed")
-        self:log("warn", "GrimmLink API request failed:", error_message)
+        self:log("warn", "GrimmLink API transport failed", method)
         return {
             success = false,
             code = nil,
@@ -296,8 +273,13 @@ function APIClient:_performRequest(base_url, method, path, body, extra_headers, 
         }
     end
 
+    if code == 409 and type(parsed) == "table" and parsed.receipt
+        and (parsed.status == "failed" or parsed.status == "resolved") then
+        return {success=false, code=code, response=parsed, headers=response_headers,
+            transport_error=false, url=url, elapsed_ms=elapsedMilliseconds()}
+    end
     local error_message = self:extractErrorMessage(response_text, code)
-    self:log("warn", "GrimmLink API HTTP", code, error_message)
+    self:log("warn", "GrimmLink API HTTP", code, method)
     return {
         success = false,
         code = code,
@@ -386,7 +368,7 @@ function APIClient:request(method, path, body, extra_headers, timeout_sec)
             error = primary.response,
         }
         details.fallback_attempted = true
-        self:log("info", "GrimmLink API: primary failed, trying fallback:", summarizeUrlForLogs(self.fallback_url))
+        self:log("info", "GrimmLink API: primary failed, trying fallback")
         local fallback_timeout = self.fallback_timeout
         if fallback_timeout == nil then
             fallback_timeout = timeout_sec or self.timeout
@@ -643,7 +625,7 @@ function APIClient:getProgress(book_hash, timeout_sec)
     return false, response or ("HTTP " .. tostring(code or "?")), code
 end
 
-function APIClient:updateProgress(progress_payload)
+function APIClient:updateProgress(progress_payload, retries)
     local book_hash = progress_payload.bookHash or progress_payload.document
     local format = tostring(progress_payload.fileFormat or progress_payload.bookType or ""):upper()
     if format == "CBX" then format = "CBZ" end
@@ -673,7 +655,7 @@ function APIClient:updateProgress(progress_payload)
     }
     local path=self.device_token and not progress_payload.reviewed and "/device/uploads/progress/" or "/progress/"
     local success, code, response = require("grimmlink_delivery").send(self,"PUT",
-        self:_apiPath(path .. self:_urlEncode(book_hash)),payload,self.device_token and not progress_payload.reviewed)
+        self:_apiPath(path .. self:_urlEncode(book_hash)),payload,self.device_token and not progress_payload.reviewed,retries)
     if success and code==202 and type(response)=="table" and response.status=="queued" then
         return false,response,code
     end
@@ -899,36 +881,20 @@ function APIClient:buildMetadataBatchPayload(book_id, book_hash, book_file_id, f
     }
 end
 
-function APIClient:buildMetadataPullPayload(book_id, book_hash, book_file_id, file_format, device, device_id, pull_since, pull_limit, item_type)
-    local payload = self:buildMetadataBatchPayload(
-        book_id,
-        book_hash,
-        book_file_id,
-        file_format,
-        device,
-        device_id,
-        nil,
-        {},
-        {},
-        pull_since,
-        pull_limit
-    )
-    payload.syncMode = "pull"
-    payload.type = item_type
-    return payload
-end
-
 function APIClient:buildMetadataPullPath(book_id, book_hash, book_file_id, cursor, limit, item_type)
     local query = {}
     local normalized_hash = tostring(book_hash or ""):match("^%s*(.-)%s*$")
     if normalized_hash ~= "" then
         query[#query + 1] = "bookHash=" .. self:_urlEncode(normalized_hash)
-    elseif book_id ~= nil and tostring(book_id) ~= "" then
+    end
+    -- Use the same book and cursor scope as batch sync. The hash is also
+    -- needed for EPUB conversion when the Adapter already knows the book ID.
+    if tonumber(book_id) then
         query[#query + 1] = "bookId=" .. self:_urlEncode(normalizeNumericId(book_id))
-    elseif book_file_id ~= nil and tostring(book_file_id) ~= "" then
+    end
+    if #query == 0 then return nil, "Book ID or hash is required" end
+    if tonumber(book_file_id) then
         query[#query + 1] = "bookFileId=" .. self:_urlEncode(normalizeNumericId(book_file_id))
-    else
-        return nil, "Book context is required"
     end
 
     local normalized_cursor = normalizeMetadataCursor(cursor)
@@ -975,11 +941,11 @@ function APIClient:pullMetadata(book_id, book_hash, book_file_id, cursor, limit,
     return false, response or ("HTTP " .. tostring(code or "?")), code
 end
 
-function APIClient:submitMetadataBatch(payload)
+function APIClient:submitMetadataBatch(payload, retries)
     local queued=self.device_token and payload and payload.syncMode~="pull"
         and (payload.rating or payload.annotations or payload.bookmarks)
     local path=queued and "/device/uploads/metadata" or "/syncs/metadata/batch"
-    local success, code, response = require("grimmlink_delivery").send(self,"POST",self:_apiPath(path),payload,queued)
+    local success, code, response = require("grimmlink_delivery").send(self,"POST",self:_apiPath(path),payload,queued,retries)
     if success and code==202 then return false,response,code end
     if success then
         if type(response) == "table" and type(response.push) == "table" and type(response.push.results) == "table" then
@@ -988,10 +954,6 @@ function APIClient:submitMetadataBatch(payload)
         return true, response, code
     end
     return false, response or ("HTTP " .. tostring(code or "?")), code
-end
-
-function APIClient:pullMetadataBatch(payload)
-    return self:submitMetadataBatch(payload)
 end
 
 local function firstNonemptyString(...)
@@ -1211,10 +1173,6 @@ function APIClient:getShelfBooks(shelf_id, shelf_type, use_snapshot)
     end
 end
 
-function APIClient:getBooksInShelf(shelf_id, shelf_type)
-    return self:getShelfBooks(shelf_id, shelf_type)
-end
-
 function APIClient:resolveDownloadHash(book_id, hinted_hash, timeout_sec, expected_file_id)
     if not expected_file_id and type(hinted_hash) == "string" then
         hinted_hash = hinted_hash:match("^%s*(.-)%s*$")
@@ -1274,8 +1232,13 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
         local authenticated, message = self:testAuth(opts.request_timeout)
         if not authenticated then return false, message end
     end
+    local now = _ok_socket and socket.gettime or os.time
+    local function elapsed(start) return math.max(0, math.floor((now()-start)*1000+0.5)) end
+    local started = now()
+    self.last_download_metrics = nil
     local download_path, path_error = self:resolveDownloadPath(book_id, opts)
     if not download_path then return false, path_error end
+    local lookup_ms, route_start = elapsed(started), now()
 
     local tmp_path = dest_path .. ".tmp"
     local expected_format = inferExpectedFormat(opts.expected_format, dest_path)
@@ -1287,8 +1250,9 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
 
     local endpoint=Route.choose(self)
     if not endpoint then file:close() os.remove(tmp_path) return false,"No verified Adapter route" end
+    local route_ms = elapsed(route_start)
     local url = endpoint .. download_path
-    self:log("info", "GrimmLink API: GET (binary)", url)
+    self:log("info", "GrimmLink API: GET (binary)")
 
     -- Auto-scale timeout based on expected file size.
     -- 120s base + 1s per MB, minimum 120s.
@@ -1352,11 +1316,13 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
 
     -- Use a custom sink instead of ltn12.sink.file so we can track progress.
     local ok,code,response_headers,checksum
+    local metrics = {now=now, elapsed=elapsed}
     if verified then
         close_file()
         os.remove(tmp_path)
         local transferred,reason,size,sha=require("grimmlink_verified_download").fetch(self,endpoint,download_path,
-            tmp_path,timeout,opts,function(req,limit) return performHttp(self,protocol,req,limit) end)
+            tmp_path,timeout,setmetatable({_metrics=metrics},{__index=opts}),
+            function(req,limit) return performHttp(self,protocol,req,limit) end)
         if not transferred then return false,reason end
         ok,code,bytes_written,checksum=true,200,size,sha
     else
@@ -1389,7 +1355,7 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
             return false, "Download cancelled"
         end
         local msg = "Download failed: HTTP " .. tostring(code or ok or "connection failed")
-        self:log("warn", "GrimmLink download error:", msg)
+        self:log("warn", "GrimmLink download error:", tonumber(code) or "transport")
         return false, msg
     end
 
@@ -1443,12 +1409,24 @@ function APIClient:downloadBookToFile(book_id, dest_path, timeout_sec_or_opts)
         end
     end
 
+    local publish_start = now()
     local rename_ok, rename_err = os.rename(tmp_path, dest_path)
     if not rename_ok then
         os.remove(tmp_path)
         return false, "Failed to save file: " .. tostring(rename_err)
     end
 
+    if verified then
+        self.last_download_metrics = {
+            lookup_ms=lookup_ms, route_ms=route_ms, transfer_ms=metrics.transfer_ms,
+            verify_copy_ms=metrics.verify_copy_ms, publish_ms=elapsed(publish_start),
+            total_ms=elapsed(started), bytes=bytes_written, resumed_bytes=metrics.offset,
+        }
+        local m = self.last_download_metrics
+        self:log("info", "GrimmLink verified download", "bytes", m.bytes, "resume", m.resumed_bytes,
+            "lookup_ms", m.lookup_ms, "route_ms", m.route_ms, "transfer_ms", m.transfer_ms,
+            "verify_copy_ms", m.verify_copy_ms, "publish_ms", m.publish_ms, "total_ms", m.total_ms)
+    end
     return true, nil, checksum
 end
 
@@ -1676,43 +1654,16 @@ echo "$REQ_STATUS" > "$REQ_EXIT"
     return handle
 end
 
-function APIClient:startAsyncProgressPull(book_hash, opts)
-    if not book_hash or book_hash == "" then
-        return nil, "Book hash is required"
-    end
-    -- Session tokens live only in this APIClient instance. KOReader can restart
-    -- while its credentials remain saved, so acquire a token before constructing
-    -- the background request instead of treating a missing in-memory token as
-    -- an unavailable async transport.
-    if not self:hasActiveSession() then
-        local authenticated, message = self:testAuth(opts and opts.timeout)
-        if not authenticated then
-            return nil, message or "Adapter authentication failed"
-        end
-    end
-    local path = self:_apiPath("/progress/" .. self:_urlEncode(book_hash) .. "?reader=koreader")
-    return self:startAsyncJSONGet(path, opts)
-end
-
 function APIClient:startAsyncMetadataPull(book_id, book_hash, book_file_id, cursor, limit, item_type, opts)
-    opts = opts or {}
+    local path, path_error = self:buildMetadataPullPath(book_id, book_hash, book_file_id, cursor, limit, item_type)
+    if not path then return nil, path_error end
+    if self.device_token then return nil, "Use the native reader transport" end
     if not self.server_url or self.server_url == "" then
         return nil, "Server URL not configured"
     end
     if not self:hasActiveSession() then
         local authenticated, message = self:testAuth()
         if not authenticated then return nil, message end
-    end
-    local path, path_error = self:buildMetadataPullPath(
-        book_id,
-        book_hash,
-        book_file_id,
-        cursor,
-        limit,
-        item_type
-    )
-    if not path then
-        return nil, path_error or "Book context is required"
     end
     return self:startAsyncJSONGet(path, opts)
 end
@@ -1789,10 +1740,6 @@ function APIClient:cancelAsyncJSONGet(handle)
     removeAsyncRequestArtifacts(handle)
 end
 
-function APIClient:cancelAsyncMetadataPull(handle)
-    return self:cancelAsyncJSONGet(handle)
-end
-
 --- Check if async download is available (curl or wget + ffi.C.system).
 -- Caches the result so the check runs only once per session.
 function APIClient:isAsyncDownloadAvailable()
@@ -1867,7 +1814,7 @@ function APIClient:startAsyncDownload(book_id, dest_path, opts)
     os.remove(script_path)
 
     local url = self.server_url .. download_path
-    self:log("info", "GrimmLink API: async GET (curl)", url)
+    self:log("info", "GrimmLink API: async GET (curl)")
 
     -- Auto-scale timeout: 180s base + 1s per MB, cap at 45 minutes.
     local timeout = opts.timeout
@@ -1944,7 +1891,7 @@ fi
     -- system() function directly via FFI.  system("cmd &") forks a
     -- background shell and returns immediately.
     ffi.C.system("sh " .. shquote(script_path) .. " </dev/null >/dev/null 2>&1 &")
-    self:log("info", "GrimmLink: async download launched via ffi.C.system, script=" .. script_path)
+    self:log("info", "GrimmLink: async download launched")
 
     return {
         dest_path       = dest_path,
@@ -2030,11 +1977,11 @@ function APIClient:pollAsyncDownload(handle)
                     end
                 end
                 -- Download succeeded. Rename tmp → final.
-                local rename_ok, rename_err = os.rename(handle.tmp_path, handle.dest_path)
+                local rename_ok = os.rename(handle.tmp_path, handle.dest_path)
                 if rename_ok then
                     return "done", bytes_so_far, total_bytes, exit_code
                 else
-                    self:log("warn", "GrimmLink: rename failed:", rename_err)
+                    self:log("warn", "GrimmLink: rename failed")
                     os.remove(handle.tmp_path)
                     return "failed", bytes_so_far, total_bytes, exit_code
                 end

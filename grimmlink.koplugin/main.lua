@@ -92,8 +92,6 @@ local DEFAULTS = Constants.DEFAULTS
 local E_READER_FRIENDLY_PRESET = Constants.E_READER_FRIENDLY_PRESET
 local DISK_SPACE_SAFETY_MARGIN_BYTES = Constants.DISK_SPACE_SAFETY_MARGIN_BYTES
 local READ_STATUS_CAPABILITY_CACHE_SECONDS = Constants.READ_STATUS_CAPABILITY_CACHE_SECONDS
-local DIR_PICKER_MAX_SCAN_ENTRIES = Constants.DIR_PICKER_MAX_SCAN_ENTRIES
-local DIR_PICKER_MAX_SHOW_DIRS = Constants.DIR_PICKER_MAX_SHOW_DIRS
 local READING_COMPLETION_PROMPT_THRESHOLD_PERCENT = Constants.READING_COMPLETION_PROMPT_THRESHOLD_PERCENT
 local READING_COMPLETION_PROMPT_RESET_PERCENT = Constants.READING_COMPLETION_PROMPT_RESET_PERCENT
 local READING_COMPLETION_PROMPT_STATE_KEY = Constants.READING_COMPLETION_PROMPT_STATE_KEY
@@ -158,44 +156,6 @@ local function buildReadingCompletionRatingState(value, summary_rating)
     if not ten_scale_rating or not five_scale_rating then
         return nil
     end
-    return {
-        value = ten_scale_rating,
-        scale = 10,
-        summary_rating = five_scale_rating,
-    }
-end
-
-local function readReadingCompletionRatingState(doc_settings, summary_rating)
-    if not doc_settings then
-        return nil
-    end
-    local state = nil
-    if type(doc_settings.readSetting) == "function" then
-        local ok, value = pcall(doc_settings.readSetting, doc_settings, READING_COMPLETION_RATING_STATE_KEY)
-        if ok then
-            state = value
-        else
-            ok, value = pcall(doc_settings.readSetting, READING_COMPLETION_RATING_STATE_KEY)
-            if ok then
-                state = value
-            end
-        end
-    end
-    if type(state) ~= "table" then
-        return nil
-    end
-
-    local ten_scale_rating = normalizeTenScaleRating(state.value)
-    local five_scale_rating = normalizeFiveScaleRating(state.summary_rating or state.raw or state.koreader_rating)
-    if not ten_scale_rating or not five_scale_rating then
-        return nil
-    end
-
-    local current_summary_rating = normalizeFiveScaleRating(summary_rating)
-    if current_summary_rating and current_summary_rating ~= five_scale_rating then
-        return nil
-    end
-
     return {
         value = ten_scale_rating,
         scale = 10,
@@ -538,19 +498,6 @@ local function normalizeSsid(value)
     return ssid
 end
 
-local function normalizeSsidForCompare(value)
-    return normalizeSsid(value):lower()
-end
-
-local function ssidEquals(left, right)
-    local a = normalizeSsidForCompare(left)
-    local b = normalizeSsidForCompare(right)
-    if a == "" or b == "" then
-        return false
-    end
-    return a == b
-end
-
 local function isValidHttpUrl(url)
     local text = safeToString(url)
     if text == "" then
@@ -741,7 +688,7 @@ if TrackingController and type(TrackingController.install) == "function" then
 end
 if MenuBuilder and type(MenuBuilder.install) == "function" then
     MenuBuilder.install(Grimmlink, {
-        ButtonDialog = ButtonDialog,
+        MenuActions = MenuActions,
         ConfirmBox = ConfirmBox,
         UIManager = UIManager,
         _ = _,
@@ -749,16 +696,13 @@ if MenuBuilder and type(MenuBuilder.install) == "function" then
         DEFAULTS = DEFAULTS,
         _gl_load_errors = _gl_load_errors,
         normalizeDeviceIdentityText = normalizeDeviceIdentityText,
-        normalizeShelfType = normalizeShelfType,
         normalizeUpdateChannel = normalizeUpdateChannel,
-        safeDbValueCall = safeDbValueCall,
         safeToString = safeToString,
         shortPrefix = shortPrefix,
     })
 end
 if SettingsController and type(SettingsController.install) == "function" then
     SettingsController.install(Grimmlink, {
-        ButtonDialog = ButtonDialog,
         ConfirmBox = ConfirmBox,
         DataStorage = DataStorage,
         InputDialog = InputDialog,
@@ -768,8 +712,6 @@ if SettingsController and type(SettingsController.install) == "function" then
         T = T,
         DEFAULTS = DEFAULTS,
         E_READER_FRIENDLY_PRESET = E_READER_FRIENDLY_PRESET,
-        DIR_PICKER_MAX_SCAN_ENTRIES = DIR_PICKER_MAX_SCAN_ENTRIES,
-        DIR_PICKER_MAX_SHOW_DIRS = DIR_PICKER_MAX_SHOW_DIRS,
         joinDirectoryPath = joinDirectoryPath,
         normalizeDeviceIdentityText = normalizeDeviceIdentityText,
         normalizeDirectoryPath = normalizeDirectoryPath,
@@ -801,6 +743,9 @@ if ConnectionController and type(ConnectionController.install) == "function" the
 end
 if FileManagerActions and type(FileManagerActions.install) == "function" then
     FileManagerActions.install(Grimmlink, {
+        ProgressSync = ProgressSync,
+        MenuActions = MenuActions,
+        ButtonDialog = ButtonDialog,
         FileManager = FileManager,
         UIManager = UIManager,
         _ = _,
@@ -1017,7 +962,6 @@ if MetadataController and type(MetadataController.install) == "function" then
         tryFlushDocSettings = tryFlushDocSettings,
         tryReadSetting = tryReadSetting,
         tryWriteSetting = tryWriteSetting,
-        lfs = lfs,
         InfoMessage = InfoMessage,
         UIManager = UIManager,
     })
