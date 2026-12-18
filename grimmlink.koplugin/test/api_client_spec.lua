@@ -157,6 +157,7 @@ end
 package.preload["ffi/sha2"] = function()
     return {
         md5 = function() return "0123456789abcdef0123456789abcdef" end,
+        sha256 = function(s) return string.rep("f",64)..s end,
     }
 end
 
@@ -211,6 +212,41 @@ describe("GrimmLink API client", function()
         client:init("http://other","reader","secret-password",false)
         assert.is_nil(client.session_token)
         assert.is_nil(client.device_token)
+    end)
+
+    it("routes failed progress receipts through the HTTP client and confirms manual replay",function()
+        local op=string.rep("a",64)
+        client.device_token="glr_test"
+        client.session_token=client.device_token
+        client.reader_route={id="reader",key="paired"}
+        client.route_result={key="paired",at=os.time(),url="http://example.com"}
+        local db={}
+        function db:getPluginSetting(k) return self[k] end
+        function db:deletePluginSetting(k) self[k]=nil end
+        function db:savePluginSetting(k,v) self[k]=v end
+        client.receipt_db=db
+        function client:parseJSON(body)
+            if body=="done" then return {nativeSync={status="synced"}} end
+            return {status=body,receipt=op}
+        end
+        local function response(status,body) return {code=status,body=body} end
+        next_http_responses={response(202,"queued"),response(409,"failed"),response(409,"failed"),
+            response(202,"queued"),response(200,"done")}
+        local body={bookHash="abc",fileFormat="PDF",currentPage=12,timestamp=100}
+        local ok,_,code=client:updateProgress(body)
+        assert.is_false(ok)
+        assert.are.equal(202,code)
+        local _,failed,status=client:updateProgress(body)
+        assert.are.equal(409,status)
+        assert.are.equal("failed",failed.status)
+        assert.are.equal("GET",captured_request.method)
+        local _,queued=client:updateProgress(body,{})
+        assert.are.equal("queued",queued.status)
+        assert.are.equal("POST",captured_request.method)
+        assert.matches("/device/receipts/"..op.."/retry$",captured_request.url)
+        assert.is_true((client:updateProgress(body)))
+        assert.are.equal("GET",captured_request.method)
+        assert.are.equal(0,#next_http_responses)
     end)
 
     it("distinguishes queued, completed and live reviewed progress",function()
@@ -403,7 +439,7 @@ describe("GrimmLink API client", function()
         assert.is_true(captured_request.url:find("/api/grimmlink/v2/syncs/metadata/batch", 1, true) ~= nil)
     end)
 
-    it("pulls metadata from the existing GET endpoint with hash priority", function()
+    it("keeps book identity and file cursor scope on metadata pulls", function()
         next_http_response = {
             body = '{"ok":true,"items":[],"nextCursor":"2026-06-05T00:01:00Z"}',
             code = 200,
@@ -424,14 +460,14 @@ describe("GrimmLink API client", function()
         assert.are.equal("GET", captured_request.method)
         assert.is_true(captured_request.url:find("/api/grimmlink/v2/syncs/metadata?", 1, true) ~= nil)
         assert.is_true(captured_request.url:find("bookHash=hash+meta", 1, true) ~= nil)
-        assert.is_true(captured_request.url:find("bookId=", 1, true) == nil)
-        assert.is_true(captured_request.url:find("bookFileId=", 1, true) == nil)
+        assert.is_true(captured_request.url:find("bookId=88", 1, true) ~= nil)
+        assert.is_true(captured_request.url:find("bookFileId=900", 1, true) ~= nil)
         assert.is_true(captured_request.url:find("cursor=2026%-06%-05T00%%3A00%%3A00Z") ~= nil)
         assert.is_true(captured_request.url:find("limit=50", 1, true) ~= nil)
         assert.is_true(captured_request.url:find("type=annotation", 1, true) ~= nil)
     end)
 
-    it("falls back from bookId to bookFileId for metadata pulls", function()
+    it("uses bookFileId as metadata scope only and requires bookId or bookHash before auth", function()
         next_http_response = {
             body = '{"ok":true,"items":[]}',
             code = 200,
@@ -441,10 +477,39 @@ describe("GrimmLink API client", function()
 
         assert.is_true(client:pullMetadata(88, nil, 900, nil, 50))
         assert.is_true(captured_request.url:find("bookId=88", 1, true) ~= nil)
-        assert.is_true(captured_request.url:find("bookFileId=", 1, true) == nil)
-
-        assert.is_true(client:pullMetadata(nil, nil, 900, nil, 50))
         assert.is_true(captured_request.url:find("bookFileId=900", 1, true) ~= nil)
+
+        captured_request = nil
+        client.session_token = nil
+        assert.is_false(client:pullMetadata(nil, nil, 900, nil, 50))
+        assert.is_nil(client:startAsyncMetadataPull(nil, "  ", 900, nil, 50))
+        assert.is_nil(captured_request)
+    end)
+
+    it("does not start a session for a paired metadata pull through the native transport", function()
+        client.session_token = nil
+        client.device_token = "glr_reader"
+        local handle, reason = client:startAsyncMetadataPull(88, "hash", 900, nil, 50)
+        assert.is_nil(handle)
+        assert.are.equal("Use the native reader transport", reason)
+        assert.is_nil(captured_request)
+    end)
+
+    it("keeps credentials and response bodies out of console logs in both modes", function()
+        local logger = require("logger")
+        local previous = logger.warn
+        local messages = {}
+        logger.warn = function(...) messages[#messages + 1] = table.concat({...}, " ") end
+        for _, debug_mode in ipairs({false, true}) do
+            client.debug_logging = debug_mode
+            client:log("warn", "Authorization:", "Bearer", "private-secret")
+            next_http_response = {body = "private-response", code = 501}
+            client:request("GET", "/books?search=private-title")
+        end
+        logger.warn = previous
+        local output = table.concat(messages, "\n")
+        assert.is_truthy(output:find("501", 1, true))
+        assert.is_nil(output:find("private", 1, true))
     end)
 
     it("rejects malformed successful metadata pull responses", function()

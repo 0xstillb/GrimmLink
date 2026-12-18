@@ -310,7 +310,7 @@ function ShelfSync:resolveDownloadDir(setting_value, preview)
         if attr and attr.mode == "directory" then
             return setting_value
         end
-        logger.warn("GrimmLink ShelfSync: configured download_dir not accessible:", setting_value)
+        logger.warn("GrimmLink ShelfSync: configured download_dir not accessible")
     end
 
     -- Read KOReader Home folder as an optional fallback root.
@@ -443,9 +443,9 @@ local function deleteSdr(local_path)
         local attr = lfs.attributes(sdr_path)
         if attr and attr.mode == "directory" then
             if deletePathRecursive(sdr_path) then
-                logger.info("GrimmLink ShelfSync: removed .sdr sidecar:", sdr_path)
+                logger.info("GrimmLink ShelfSync: removed .sdr sidecar")
             else
-                logger.warn("GrimmLink ShelfSync: failed to remove .sdr sidecar:", sdr_path)
+                logger.warn("GrimmLink ShelfSync: failed to remove .sdr sidecar")
             end
         end
     end
@@ -507,20 +507,14 @@ local function moveSdrSidecarsWithWarning(source_path, target_path)
                 local target_attr = safeLfsAttributes(target_sdr_path)
                 if target_attr then
                     warning_count = warning_count + 1
-                    logger.warn("GrimmLink ShelfSync: .sdr target already exists, keeping source sidecar:", target_sdr_path)
+                    logger.warn("GrimmLink ShelfSync: .sdr target already exists, keeping source sidecar")
                 else
-                    local moved, move_err = os.rename(sdr_path, target_sdr_path)
+                    local moved = os.rename(sdr_path, target_sdr_path)
                     if moved then
-                        logger.info("GrimmLink ShelfSync: moved .sdr sidecar:", sdr_path, "=>", target_sdr_path)
+                        logger.info("GrimmLink ShelfSync: moved .sdr sidecar")
                     else
                         warning_count = warning_count + 1
-                        logger.warn(
-                            "GrimmLink ShelfSync: failed to move .sdr sidecar:",
-                            sdr_path,
-                            "=>",
-                            target_sdr_path,
-                            tostring(move_err)
-                        )
+                        logger.warn("GrimmLink ShelfSync: failed to move .sdr sidecar")
                     end
                 end
             end
@@ -545,17 +539,17 @@ function ShelfSync:deleteLocalBook(entry, delete_sdr, download_dir)
             managed_roots = managed_roots,
         })
         if not allow_delete then
-            logger.warn("GrimmLink ShelfSync: skip delete (" .. tostring(reason) .. "):", entry and entry.local_path or "")
+            logger.warn("GrimmLink ShelfSync: skip delete (" .. tostring(reason) .. ")")
             return false, reason
         end
     else
         if entry.downloaded_by_grimmlink ~= 1 then
-            logger.warn("GrimmLink ShelfSync: skip delete (not downloaded by GrimmLink):", entry.local_path)
+            logger.warn("GrimmLink ShelfSync: skip delete (not downloaded by GrimmLink)")
             return false, "not_downloaded_by_grimmlink"
         end
         if entry.local_path and entry.local_path ~= "" then
             if not isPathUnderAnyDirectory(entry.local_path, managed_roots) then
-                logger.warn("GrimmLink ShelfSync: skip delete (outside managed roots):", entry.local_path)
+                logger.warn("GrimmLink ShelfSync: skip delete (outside managed roots)")
                 return false, "outside_managed_roots"
             end
         end
@@ -570,15 +564,15 @@ function ShelfSync:deleteLocalBook(entry, delete_sdr, download_dir)
     if attr and attr.mode == "file" then
         local removed, remove_err = os.remove(entry.local_path)
         if not removed then
-            logger.warn("GrimmLink ShelfSync: failed to delete local book:", entry.local_path, tostring(remove_err))
+            logger.warn("GrimmLink ShelfSync: failed to delete local bookId=", entry.book_id)
             return false, "remove_failed: " .. tostring(remove_err)
         end
-        logger.info("GrimmLink ShelfSync: deleted local book:", entry.local_path)
+        logger.info("GrimmLink ShelfSync: deleted local bookId=", entry.book_id)
         if delete_sdr then
             deleteSdr(entry.local_path)
         end
     elseif attr and attr.mode ~= "file" then
-        logger.warn("GrimmLink ShelfSync: skip delete (local path is not a file):", entry.local_path)
+        logger.warn("GrimmLink ShelfSync: skip delete (local path is not a file)")
         return false, "local_path_not_file"
     end
 
@@ -1044,7 +1038,7 @@ function ShelfSync:processPendingShelfRemovals(shelf_id, shelf_type, download_di
                 self.db:incrementPendingShelfRemovalRetryCount(entry.book_id, entry.shelf_id, normalized_type)
                 result.failed = result.failed + 1
                 result.errors[#result.errors + 1] = "Failed to remove pending bookId=" .. tostring(entry.book_id) .. ": " .. tostring(response_or_err)
-                logger.warn("GrimmLink ShelfSync:", result.errors[#result.errors])
+                logger.warn("GrimmLink ShelfSync: pending removal failed bookId=", entry.book_id)
             end
         end
     end
@@ -1176,7 +1170,6 @@ function ShelfSync:prepareSyncPlan(opts)
 
     local function progress(msg)
         if opts.on_progress then opts.on_progress(msg) end
-        logger.info("GrimmLink ShelfSync:", msg)
     end
 
     local state = opts.plan_state
@@ -1229,7 +1222,7 @@ function ShelfSync:prepareSyncPlan(opts)
             if not ok then
                 local err = classifyShelfFetchError(fetch_code, fetched_books)
                 result.errors[#result.errors + 1] = err
-                logger.warn("GrimmLink ShelfSync:", err)
+                logger.warn("GrimmLink ShelfSync: shelf fetch failed", tonumber(fetch_code) or "transport")
                 return plan
             end
             remote_books = fetched_books
@@ -1644,7 +1637,7 @@ function ShelfSync:prepareSyncPlan(opts)
                             self.db:saveBookCache(candidate_path, "", book_id, book.title, book.author)
                         end
                         result.skipped = result.skipped + 1
-                        logger.info("GrimmLink ShelfSync: reused existing file for bookId=" .. tostring(book_id) .. " at " .. candidate_path)
+                        logger.info("GrimmLink ShelfSync: reused existing file for bookId=" .. tostring(book_id))
                         should_continue = true
                     end
                 end
@@ -1737,7 +1730,7 @@ function ShelfSync:downloadItemToFile(item, download_opts, api, staging_path)
     local dl_ok, dl_err, checksum = (api or self.api):downloadBookToFile(book_id, staging_path or item.dest_path, dl_opts)
     if not dl_ok then
         local err = "Failed to download bookId=" .. tostring(book_id) .. ": " .. tostring(dl_err)
-        logger.warn("GrimmLink ShelfSync:", err)
+        logger.warn("GrimmLink ShelfSync: download failed bookId=", book_id)
         return false, err
     end
     item.verified_sha=checksum
@@ -1799,7 +1792,7 @@ function ShelfSync:recordDownload(item, shelf_id, sync_start, downloaded_files_t
         self.db:saveBookCache(item.dest_path, "", item.book_id, book.title, book.author)
     end
     self:queueDownloadedFileForRefresh(item.dest_path, downloaded_files_to_refresh, downloaded_files_to_refresh_set)
-    logger.info("GrimmLink ShelfSync: downloaded bookId=" .. tostring(item.book_id) .. " to " .. item.dest_path)
+    logger.info("GrimmLink ShelfSync: downloaded bookId=" .. tostring(item.book_id))
 end
 
 -- Add a downloaded file to the post-sync refresh queue.
@@ -2099,7 +2092,7 @@ function ShelfSync:runCleanupPhaseBatch(cleanup, result, cleanup_state, max_item
                     result.failed = (tonumber(result.failed) or 0) + 1
                     local err = "Failed to delete local bookId=" .. tostring(entry.book_id) .. ": " .. tostring(delete_err)
                     recordBookIssue(result, entry.book_id, entry.remote_title or entry.remote_filename, err)
-                    logger.warn("GrimmLink ShelfSync:", err)
+                    logger.warn("GrimmLink ShelfSync: delete failed bookId=", entry.book_id)
                 end
             else
                 if self.db.removeShelfMappingOnly then
@@ -2139,7 +2132,6 @@ function ShelfSync:syncShelf(opts)
 
     local function progress(msg)
         if opts and opts.on_progress then opts.on_progress(msg) end
-        logger.info("GrimmLink ShelfSync:", msg)
     end
 
     -- Download sequentially (blocking — same behaviour as before).
@@ -2251,7 +2243,7 @@ function ShelfSync:writeMetadataIndex(shelf_id, shelf_type_or_download_dir, down
     local json = require("json")
     local ok, encoded = pcall(json.encode, index)
     if not ok then
-        logger.warn("GrimmLink ShelfSync: failed to encode metadata index:", encoded)
+        logger.warn("GrimmLink ShelfSync: failed to encode metadata index")
         return nil
     end
     local fh = io.open(index_path, "w")
@@ -2475,7 +2467,7 @@ function ShelfSync:deleteFromBookInfoCache(local_path)
     end
     cache_conn:close()
     if ok then
-        logger.info("GrimmLink: removed bookinfo_cache row:", dir .. "/" .. fname)
+        logger.info("GrimmLink: removed bookinfo_cache row")
     end
     return ok
 end

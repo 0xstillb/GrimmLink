@@ -8,30 +8,37 @@ function M.new()
 end
 
 function M:syncThisBookFromPath(plugin, file_path)
-    local context = plugin:resolveBookContextByPath(file_path)
-    if not context then
-        plugin:showMessage(_("No file selected"), 3)
-        return
-    end
-    if not plugin:isTrackingEnabled(context.file_hash, context.file_path) then
-        plugin:showTrackingDisabledMessage()
-        return
-    end
-
-    if plugin.current_session and plugin.current_session.file_path == context.file_path then
-        local snapshot = plugin:getCurrentProgressSnapshot(
-            plugin.current_session.file_hash,
-            plugin.current_session.file_path,
-            plugin.current_session.book_id,
-            plugin.current_session.book_file_id
-        )
-        plugin:pushProgressSnapshot(snapshot, "manual", false)
-        plugin:syncPendingNow(false, { progress_limit = 20, session_limit = 50 })
-    else
+    local session = plugin.current_session
+    if not session or not file_path or session.file_path ~= file_path then
         plugin:showMessage(_("Open the book to sync progress"), 3)
+        return
     end
+    if not session.file_hash or session.file_hash == "" then
+        plugin:showMessage(_("Could not calculate book hash"), 3)
+        return
+    end
+    if not plugin:isTrackingEnabled(session.file_hash, file_path) then
+        return plugin:showTrackingDisabledMessage()
+    end
+    if plugin._pending_job or (plugin._isShelfSyncRunning and plugin:_isShelfSyncRunning()) then
+        return plugin:showMessage(_("Sync already in progress"), 2)
+    end
+    if plugin:isProgressPaused(session.file_hash) then return plugin:manualPullProgress() end
+    local snapshot = plugin:getCurrentProgressSnapshot(session.file_hash, file_path, session.book_id, session.book_file_id)
+    -- With a queue, the worker is the sole sender. A direct PUT followed by
+    -- a pending sync could immediately send the same 202 receipt twice.
+    if plugin.offline_queue_enabled then
+        if not plugin:queueProgressSnapshot(snapshot) then
+            return plugin:showMessage(_("Could not save this reading position."), 4)
+        end
+        if not plugin:isOnline() then
+            return plugin:showMessage(_("Saved progress to offline queue"), 3)
+        end
+    elseif plugin:pushProgressSnapshot(snapshot, "manual", false) == false then
+        return
+    end
+    return plugin:syncPendingNow(false)
 end
-
 function M:pullRemoteProgressFromPath(plugin, file_path)
     if not plugin.current_session or plugin.current_session.file_path ~= file_path then
         plugin:showMessage(_("Open the book first to pull progress"), 3)

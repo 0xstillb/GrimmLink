@@ -231,9 +231,12 @@ local function newDb()
         return true
     end
 
-    function db:deletePendingProgress(id)
+    function db:deletePendingProgress(id, expected_payload)
         for index, item in ipairs(self.pending_progress) do
             if item.id == id then
+                if expected_payload and (item.paused or item.payload_json ~= expected_payload) then
+                    return false, "superseded"
+                end
                 table.remove(self.pending_progress, index)
                 return true
             end
@@ -1857,6 +1860,87 @@ describe("GrimmLink helper methods", function()
         assert.are.equal("hash-8", plugin.db.book_cache_calls[1].file_hash)
     end)
 
+    it("uploads edited notes with the original key and skips unchanged metadata", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local ctx = { file_path = "/books/demo.epub", file_hash = "edit", book_id = 70 }
+        plugin.ui.document.file = ctx.file_path
+        local entry = { page = "/body/a", pos0 = "/body/a", pos1 = "/body/b", drawer = "lighten",
+            text = "line", note = "first", datetime = "2026-05-01" }
+        plugin.ui.doc_settings = newDocSettings({ annotations = { entry } })
+        local function queue()
+            return plugin:queueMetadataFromContext(ctx, plugin:extractMetadataForContext(ctx), "test").queued
+        end
+        assert.are.equal(1, queue())
+        local first = plugin.db.pending_metadata_items[1]
+        plugin:markMetadataRowSynced(first)
+        assert.are.equal(0, queue())
+        entry.note = "second"
+        assert.are.equal(1, queue())
+        assert.are.equal(first.dedupe_key, plugin.db.pending_metadata_items[1].dedupe_key)
+    end)
+
+    it("queues an EPUB CFI only from the matching open document", function()
+        local plugin = newPlugin({metadata_sync_enabled = true})
+        local ctx = {file_hash="epub", file_path="/books/epub.epub", book_id=70}
+        plugin.ui.document = { file=ctx.file_path, getEPubCFIFromXPointer=function(_, xp)
+            if xp == "/body/a" then return "epubcfi(/6/4!/4/2)" end
+        end }
+        local items = {bookmarks={{page="/body/a", pageno=100}}}
+        plugin:queueMetadataFromContext(ctx, items, "test")
+        ctx.file_path, ctx.file_hash = "/books/different.epub", "another"
+        plugin:queueMetadataFromContext(ctx, items, "test")
+        local rows = plugin.db.pending_metadata_items
+        local first = plugin:buildMetadataBookmarkPayload(rows[1], json.decode(rows[1].payload_json))
+        assert.are.equal("epubcfi(/6/4!/4/2)", first.location.cfi)
+        assert.are.equal("/body/a", first.location.pos0)
+        assert.is_nil(first.page)
+        assert.is_nil(json.decode(rows[2].payload_json).cfi)
+    end)
+
+    it("round trips EPUB anchors and accepts remote edits without echoing imports", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local ctx = { file_path = "/books/demo.epub", file_hash = "ep", book_id = 70 }
+        plugin.ui.document.file = ctx.file_path
+        plugin.ui.doc_settings = newDocSettings({ annotations = {} })
+        local bm = plugin:buildMetadataBookmarkPayload({}, { page = "/body/a", pageno = 91 })
+        assert.are.equal("/body/a", bm.location.pos0)
+        assert.is_nil(bm.page)
+        local items = {
+            { type = "bookmark", dedupeKey = "b", contentHash = "v1", payload = { pos0 = "/body/a", notes = "one" } },
+            { type = "annotation", dedupeKey = "a", payload = { pos0 = "/body/b", pos1 = "/body/c", text = "text" } },
+            { type = "rating", dedupeKey = "r", payload = { value = 7, scale = 10 } },
+        }
+        assert.are.equal(3, plugin:applyPulledMetadataItems(ctx, items).applied)
+        items[1].contentHash, items[1].payload.notes = "v2", "two"
+        assert.are.equal(1, plugin:applyPulledMetadataItems(ctx, items).applied)
+        local entries = plugin.ui.doc_settings._store.annotations
+        assert.are.equal(2, #entries)
+        assert.are.equal("two", entries[1].note)
+        assert.are.equal("/body/b", entries[2].page)
+        local values = plugin:extractMetadataForContext(ctx)
+        assert.are.equal(1, #values.bookmarks)
+        assert.are.equal(0, plugin:queueMetadataFromContext(ctx, values, "close").queued)
+        entries[1].note = "local"
+        assert.are.equal(1, plugin:queueMetadataFromContext(ctx, plugin:extractMetadataForContext(ctx), "edit").queued)
+    end)
+
+    it("round trips PDF positions and bounding boxes without table addresses", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local ctx = { file_path = "/books/demo.pdf", file_hash = "pdf", book_id = 70 }
+        plugin.ui.document.file = ctx.file_path
+        local entry = { text = "line", page = 12, pos0 = { page = 12, x = 1, y = 2 },
+            pos1 = { page = 12, x = 3, y = 4 }, pboxes = {{ x = 1, y = 2, w = 3, h = 4 }} }
+        plugin.ui.doc_settings = newDocSettings({ annotations = { entry } })
+        local payload = plugin:extractMetadataForContext(ctx).highlights[1]
+        assert.is_nil(payload.pos0:find("table:"))
+        local restored = plugin:buildRemoteAnnotationEntry({ type = "annotation" },
+            plugin:buildMetadataAnnotationPayload({}, payload))
+        assert.are.equal(12, restored.page)
+        assert.are.same(entry.pos0, restored.pos0)
+        assert.are.same(entry.pos1, restored.pos1)
+        assert.are.same(entry.pboxes, restored.pboxes)
+    end)
+
     it("queues metadata items on close and dedupes on repeated close", function()
         local plugin = newPlugin()
         plugin.extractMetadataForContext = function()
@@ -1949,6 +2033,27 @@ describe("GrimmLink helper methods", function()
         plugin:syncPendingNow(false)
         assert.are.equal(1, #plugin.db.pending_metadata_items)
         assert.are.equal("rating", plugin.db.pending_metadata_items[1].item_type)
+    end)
+
+    it("displays interactive 202 receipts without dropping progress or metadata", function()
+        local p = newPlugin({ metadata_sync_enabled = true, refreshApiClient = function() return true end })
+        local function queued() return false, {status="queued"}, 202 end
+        p.api.updateProgress = queued
+        p.api.submitMetadataBatch = queued
+        p.db.pending_metadata_items = {{
+            id=42, book_id=1, file_hash="hash", item_type="rating", dedupe_key="r1",
+            payload_json=json.encode({rating=4}), retry_count=0,
+        }}
+        p:queueProgressSnapshot({bookHash="hash",fileFormat="PDF",currentPage=12})
+        local synced, failed = p:syncPendingProgress(false, 10, true)
+        assert.same({0,0}, {synced,failed})
+        assert.are.equal("Position queued on Adapter", UIManager:getLastShown().text)
+        assert.are.equal(1, p.db:getPendingProgressCount())
+        synced, failed = p:syncPendingMetadata(false)
+        assert.same({0,0}, {synced,failed})
+        assert.are.equal("Metadata queued on Adapter", UIManager:getLastShown().text)
+        assert.are.equal(1, #p.db.pending_metadata_items)
+        assert.are.equal(2, p._adapter_accepted)
     end)
 
     it("syncs pending metadata rows using per-item statuses", function()
@@ -3070,7 +3175,30 @@ describe("GrimmLink helper methods", function()
         assert.are.equal("2026-06-05T00:00:00Z", plugin.db.settings[cursor_key])
     end)
 
-    it("drops invalid metadata rows and stops retrying after max retry", function()
+    it("does not mark a note edited during upload as synced or consume its pull cursor",function()
+        local p=newPlugin({metadata_sync_enabled=true})
+        local row={id=1,file_hash="note",book_id=7,item_type="annotation",dedupe_key="a",
+            payload_json=json.encode({text="highlight",note="first",page=4}),retry_count=0}
+        p.db.pending_metadata_items={row}
+        p.db.pendingMetadataPayload=function(_,hash,kind,key)
+            assert.are.same({"note","annotation","a"},{hash,kind,key})
+            return p.db.pending_metadata_items[1].payload_json
+        end
+        local cursor=p:metadataCursorKey("note",7,nil,"all")
+        p.api.submitMetadataBatch=function()
+            p.db.pending_metadata_items={{id=1,file_hash="note",book_id=7,item_type="annotation",dedupe_key="a",
+                payload_json=json.encode({text="highlight",note="later",page=4}),retry_count=0}}
+            return true,{results={annotations={{status="success",dedupeKey="a"}}},
+                pull={ok=true,nextCursor="2026-12-01T12:00:00Z",items={}}},200
+        end
+        local synced,failed=p:syncPendingMetadata(true,10,true,p.api)
+        assert.are.same({0,0},{synced,failed})
+        assert.are.equal("later",json.decode(p.db.pending_metadata_items[1].payload_json).note)
+        assert.is_nil(p.db.settings[cursor])
+        assert.is_false(p.db:isMetadataItemSynced("note","annotation","a"))
+    end)
+
+    it("drops invalid metadata rows but retains unconfirmed edits after the retry limit", function()
         local plugin = newPlugin({
             metadata_sync_enabled = true,
             metadata_retry_max = 1,
@@ -3112,7 +3240,8 @@ describe("GrimmLink helper methods", function()
         local synced, failed = plugin:syncPendingMetadata(true)
         assert.are.equal(0, synced)
         assert.are.equal(2, failed)
-        assert.are.equal(0, #plugin.db.pending_metadata_items)
+        assert.are.equal(1, #plugin.db.pending_metadata_items)
+        assert.are.equal("b-drop", plugin.db.pending_metadata_items[1].dedupe_key)
     end)
 
     it("skips close auto sync/session/metadata when tracking is disabled for the book", function()
@@ -3635,6 +3764,46 @@ describe("GrimmLink helper methods", function()
         assert.are.equal(0,p.db:getPendingProgressCount())
     end)
 
+    it("keeps a later page turn and its local snapshot while completing an older receipt", function()
+        local p=newPlugin()
+        local first={bookHash="flight",fileFormat="PDF",currentPage=12,timestamp=100}
+        local later={bookHash="flight",fileFormat="PDF",currentPage=19,timestamp=101}
+        p:queueProgressSnapshot(first, first)
+        local last=19
+        p.rememberLocalSnapshot=function(_,_,item) last=item.currentPage end
+        p.api.updateProgress=function()
+            p:queueProgressSnapshot(later, later)
+            return true,{},200
+        end
+        local synced,failed=p:syncPendingProgress(true)
+        assert.are.same({0,0},{synced,failed})
+        assert.are.equal(19,last)
+        assert.are.equal(19,json.decode(p.db.pending_progress[1].payload_json).currentPage)
+        p.api.updateProgress=function() return true,{},200 end
+        assert.are.equal(1,p:syncPendingProgress(true))
+        assert.are.equal(0,p.db:getPendingProgressCount())
+        assert.are.equal(19,last)
+    end)
+
+    it("retains paired uploads on permanent errors and retries only on manual sync", function()
+        local p=newPlugin()
+        p.refreshApiClient=function() return true end
+        p.api.device_token="paired"
+        local item={bookHash="queued",fileFormat="PDF",currentPage=5,timestamp=101}
+        p:queueProgressSnapshot(item,item)
+        local manual
+        p.api.updateProgress=function(_,_,attempts)
+            manual=attempts
+            return false,"Not found",404
+        end
+        p:syncPendingProgress(true)
+        assert.is_nil(manual)
+        assert.are.equal(1,p.db:getPendingProgressCount())
+        p:syncPendingProgress(true,10,true)
+        assert.is_table(manual)
+        assert.are.equal(1,p.db:getPendingProgressCount())
+    end)
+
     it("manual connection test retries local and clears cooldown after success", function()
         local plugin = newPlugin({
             server_url = "http://192.168.1.116:8085",
@@ -3853,6 +4022,24 @@ describe("GrimmLink helper methods", function()
         assert.is_truthy(table.concat(UIManager.getShownTexts(), " "):find("Try again", 1, true))
     end)
 
+    it("masks credentials and reader proof in logs and diagnostics", function()
+        local logger = dofile("grimmlink_file_logger.lua")
+        for _, line in ipairs({
+            "Authorization: Bearer private1",
+            "authorization: Basic private2",
+            "X-Reader-Proof: private3",
+            "X-Reader-Nonce=private4",
+            '{"deviceToken": "private5", "password": "test private6"}',
+            "pairingCode=private7",
+            "https://private8:secret@host/device/route/private9?token=private10",
+            "glr_private11" .. string.rep("X", 35),
+        }) do
+            assert.is_nil(logger:_sanitizeMessage(line):find("private", 1, true))
+        end
+        assert.are.equal("progress HTTP 202", logger:_sanitizeMessage("progress HTTP 202"))
+        assert.is_nil(logger:_sanitizeMessage('{"code":"123456"}'):find("123456", 1, true))
+    end)
+
     it("saves sync reports in their own bounded file", function()
         local lfs = require("lfs")
         local logger = dofile("grimmlink_file_logger.lua")
@@ -3862,20 +4049,22 @@ describe("GrimmLink helper methods", function()
         local connection_path = dir .. "/grimmlink-connection.log"
         local ok, err = pcall(function()
             local log = logger:new({log_dir = dir, max_sync_bytes = 128})
-            assert.are.equal(connection_path, log:saveConnectionReport("test connection"))
-            assert.are.equal(sync_path, log:saveSyncReport("first sync"))
+            assert.are.equal(connection_path, log:saveConnectionReport("test connection\nX-Reader-Proof: private1"))
+            assert.are.equal(sync_path, log:saveSyncReport("first sync\nBearer private2"))
             assert.are.equal(sync_path, log:saveSyncReport("second sync"))
             local file = assert(io.open(sync_path, "rb"))
             local reports = file:read("*a")
             file:close()
             assert.is_truthy(reports:find("first sync", 1, true))
             assert.is_truthy(reports:find("second sync", 1, true))
+            assert.is_nil(reports:find("private", 1, true))
             assert.are.equal(sync_path, log:saveSyncReport(string.rep("x", 80)))
             assert.is_true(lfs.attributes(sync_path, "size") <= 128)
             file = assert(io.open(connection_path, "rb"))
             local connection = file:read("*a")
             file:close()
             assert.is_truthy(connection:find("test connection", 1, true))
+            assert.is_nil(connection:find("private", 1, true))
         end)
         os.remove(sync_path)
         os.remove(connection_path)
@@ -4198,6 +4387,29 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.are.equal("secret", plugin.password)
         assert.is_true(saved_callback)
         assert.is_false(prompted)
+    end)
+
+    it("does not restore an old LAN route from work completed after a network change", function()
+        local plugin = newPlugin()
+        plugin.api.reader_route={id="paired"}
+        plugin.getSocketHandoff=function() return nil end
+        plugin.refreshApiClient=function() return true end
+        plugin.sync_on_network_connected=false
+        local deliver
+        plugin.runAdapterTask=function(_,work,finish)
+            local result=work()
+            deliver=function() finish(true,result) end
+        end
+        local accepted
+        plugin:runAdapterRequest(function(api)
+            api.route_result={source="local",url="http://lan"}
+            return true,{},200
+        end,function(ok) accepted=ok end)
+        plugin:onNetworkConnected()
+        plugin.api.route_result={source="remote",url="http://tail"}
+        deliver()
+        assert.is_true(accepted)
+        assert.are.equal("remote",plugin.api.route_result.source)
     end)
 
     it("skips immediate onNetworkConnected sync during resume grace window", function()
@@ -5134,6 +5346,125 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.is_false(sync_called)
     end)
 
+    it("runs only metadata in the background and distinguishes queued receipts from success", function()
+        local pending, dispatch, message = {}
+        local plugin = newPlugin({
+            metadata_sync_enabled = true,
+            canRunAdapterTask = function() return true end,
+            runAfterUiSettles = function(_, work) pending[#pending+1] = work end,
+            runAdapterRequest = function(_, work, cb) dispatch = {work = work, cb = cb} end,
+            showMessage = function(_, msg) message = msg end,
+            extractAndQueueCurrentMetadata = function() return { queued = { queued = 1 } } end,
+            syncPendingProgress = function() error("unexpected progress") end,
+        })
+        plugin.db.pending_metadata_items = {{
+            id = 1, file_hash = "h", book_id = 12, item_type = "rating", dedupe_key = "h:rating:7",
+            payload_json = json.encode({rating = 7, ratingScale = 10}),
+        }}
+        plugin.api.submitMetadataBatch = function(api, body)
+            local ok, code, data = api:request("POST", "/metadata", body)
+            return ok, data, code
+        end
+        plugin:syncMetadataNow()
+        assert.matches("Metadata Sync", UIManager:getLastShown().title)
+        assert.is_nil(dispatch)
+        table.remove(pending, 1)()
+        table.remove(pending, 1)()
+        dispatch.cb(dispatch.work({ request = function(_, method, path, body)
+            assert.are.equal(7, body.rating.value)
+            return true, 202, {status = "queued"}
+        end }))
+        assert.is_nil(message)
+        assert.are.equal(1, #plugin.db.pending_metadata_items)
+        assert.matches("Notes, bookmarks and ratings", UIManager:getLastShown().title)
+        table.remove(pending, 1)()
+        dispatch.cb(dispatch.work({ request = function()
+            return true, 200, {push = {results = {rating = {dedupeKey = "h:rating:7", status = "SUCCESS"}}}}
+        end }))
+        assert.matches("Queued on Adapter: 0", message)
+        assert.matches("Synced: 1", message)
+        assert.are.equal(0, #plugin.db.pending_metadata_items)
+        assert.is_nil(plugin._pending_job)
+    end)
+
+    it("repairs missing details in a paired create receipt before clearing the queue", function()
+        local p = newPlugin({metadata_sync_enabled=true, refreshApiClient=function() return true end})
+        p.api.device_token = "reader"
+        local ctx = {file_hash = "repair", book_id = 12, file_path = "/books/demo.pdf"}
+        p:queueMetadataFromContext(ctx, {bookmarks={{page=5, text="quote", notes="keep me"}}}, "test")
+        local key = p.db.pending_metadata_items[1].dedupe_key
+        local calls = 0
+        p.api.submitMetadataBatch = function(_, body)
+            calls = calls + 1
+            local push = {results={bookmarks={{status="SUCCESS", dedupeKey=key}}}}
+            if body.cursor then
+                assert.are.equal("keep me",body.bookmarks[1].notes)
+                assert.is_nil(body.rating)
+                if calls == 2 then return false, {status="queued"}, 202 end
+                return true, {push=push, pull={ok=true,items={}}}, 200
+            end
+            return true, {push=push,pull={ok=true,nextCursor="2026-12-17T01:01:01Z",items={{
+                type="bookmark",dedupeKey=key,payload={title="quote",page=5,notes=function() end}
+            }}}},200
+        end
+        assert.are.equal(0, (p:syncPendingMetadata(true)))
+        assert.are.equal(1,#p.db.pending_metadata_items)
+        assert.are.equal(1,(p:syncPendingMetadata(true)))
+        assert.are.equal(4,calls)
+        assert.are.equal(0,#p.db.pending_metadata_items)
+    end)
+
+    it("keeps JSON nulls out of SQLite when recording imported metadata", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local ctx = { file_hash = "nulls", file_path = "/books/demo.pdf", book_id = 70 }
+        local null = function() end
+        plugin.ui.document.file = ctx.file_path
+        plugin.ui.doc_settings = newDocSettings({ annotations = {} })
+        local record = plugin.db.markRemoteMetadataItemApplied
+        plugin.db.markRemoteMetadataItemApplied = function(db, row)
+            for _, value in pairs(row) do
+                if type(value) == "function" then error("cannot bind null sentinel") end
+            end
+            return record(db, row)
+        end
+        local item = { type = "bookmark", dedupeKey = "webkey", bookId = null, bookFileId = null,
+            payloadJson = null, payload = { title = "bookmark", page = 3 } }
+        assert.are.equal(1, plugin:applyPulledMetadataItems(ctx, {item}).applied)
+        assert.is_true(plugin.db:isRemoteMetadataItemApplied(ctx.file_hash, "bookmark", "webkey"))
+        assert.are.equal(0, plugin:queueMetadataFromContext(ctx, plugin:extractMetadataForContext(ctx), "close").queued)
+    end)
+
+    it("keeps the cursor when the import history cannot be persisted", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local ctx = { file_hash = "retry", file_path = "/books/demo.pdf", book_id = 70 }
+        plugin.ui.document.file = ctx.file_path
+        plugin.ui.doc_settings = newDocSettings({ annotations = {} })
+        plugin.db.markRemoteMetadataItemApplied = function() return false end
+        local result = plugin:processMetadataPullResponse(ctx, {
+            items = {{ type = "bookmark", dedupeKey = "web", payload = { page = 2 } }},
+            nextCursor = "2026-12-16T00:00:00Z",
+        }, 200, true)
+        assert.are.equal(1, result.failed)
+        assert.is_false(result.cursor_saved)
+    end)
+
+    it("defers remote edits while the same local note is waiting for delivery", function()
+        local plugin = newPlugin({ metadata_sync_enabled = true })
+        local ctx = { file_path = "/books/demo.epub", file_hash = "h", book_id = 12 }
+        plugin.ui.document.file = ctx.file_path
+        plugin.ui.doc_settings = newDocSettings({ annotations = {} })
+        plugin.db.pendingMetadataPayload = function(_, hash, kind, key)
+            if hash == "h" and kind == "annotation" and key == "h1" then return "pending" end
+        end
+        local result = plugin:processMetadataPullResponse(ctx, {
+            items = {{ type = "annotation", dedupeKey = "h1", payload = { note = "older" } }},
+            nextCursor = "2026-12-16T00:00:00Z",
+        }, 200, true)
+        assert.are.equal(1, result.deferred)
+        assert.is_false(result.cursor_saved)
+        assert.are.equal(0, #plugin.ui.doc_settings._store.annotations)
+    end)
+
     it("shows progress/result messages for manual metadata sync", function()
         local plugin = newPlugin({
             metadata_sync_enabled = true,
@@ -5355,57 +5686,150 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.are.equal("/sdcard/koreader/Book", captured_opts.download_dir)
     end)
 
+    it("executes every library and reader menu leaf in isolation with paired and KOSync accounts", function()
+        local seen = {}
+        local function fixture(paired, reading)
+            local p = newPlugin({
+                download_dir = "/books", shelf_sync_enabled = true, metadata_sync_enabled = true,
+                current_session = reading and {file_path="/books/demo.epub", file_hash="hash", book_id=123} or nil,
+                isDirectory = function() return true end, ensureDirectoryExists = function() return true end,
+                isDirectoryWritable = function() return true end, writeJsonFile = function() return true end,
+                runAdapterTask = function(_, work, done) done(true, work()) end,
+                getAvailableDiskBytes = function() return 0 end,
+                runAfterUiSettles = function(_, work) work() end,
+            })
+            p.db.getAllShelfSyncEntries = function() return {} end
+            if paired then
+                p.password = ""
+                p.reader_grant = {url=p.server_url, account=p.username, token="glr_test"}
+            end
+            local dispatched = false
+            -- Stop at the boundary before network activity, file writes or document changes.
+            for _, method in ipairs({
+                "exportDebugInfo", "exportSettingsBackup", "exportLocalDiagnosticsBundle",
+                "checkForUpdates", "syncShelfNow", "showContinueReading",
+                "startProgressPull", "syncPendingNow", "startRemoteMetadataPullAsync",
+                "matchBookByPath", "syncMetadataNow", "extractAndQueueCurrentMetadata",
+            }) do
+                assert.is_function(p[method], method)
+                p[method] = function() dispatched = true end
+            end
+            return p, function() return dispatched end
+        end
+        for _, paired in ipairs({false, true}) do
+            for _, reading in ipairs({false, true}) do
+                local function visit(items, path, indexes)
+                    local siblings = {}
+                    for index, item in ipairs(items) do
+                        local label = getMenuItemText(item)
+                        assert.is_string(label)
+                        local name = path .. "/" .. label
+                        assert.is_nil(siblings[label], name)
+                        siblings[label] = true
+                        indexes[#indexes + 1] = index
+                        if item.sub_item_table then
+                            assert.is_nil(item.callback, name)
+                            assert.is_true(#item.sub_item_table > 0, name)
+                            visit(item.sub_item_table, name, indexes)
+                        else
+                            local p, dispatched = fixture(paired, reading)
+                            local node = {sub_item_table=p:buildTabItems()}
+                            for _, i in ipairs(indexes) do node = node.sub_item_table[i] end
+                            assert.is_function(node.callback, name)
+                            if node.enabled_func then node.enabled_func() end
+                            local before = node.checked_func and node.checked_func()
+                            UIManager.reset()
+                            local ok, err = pcall(node.callback)
+                            assert.is_true(ok, name .. " " .. tostring(err))
+                            assert.is_true(dispatched() or UIManager.getLastShown() ~= nil
+                                or (node.checked_func ~= nil and node.checked_func() ~= before), name)
+                            seen[name] = true
+                        end
+                        indexes[#indexes] = nil
+                    end
+                end
+                local p = fixture(paired, reading)
+                visit(p:buildTabItems(), "", {})
+            end
+        end
+        local count = 0
+        for _ in pairs(seen) do count = count + 1 end
+        assert.are.equal(85, count)
+    end)
+
+    it("rebuilds the dedicated tab without duplicating it or switching plugin instances", function()
+        local name = "apps/filemanager/filemanagermenu"
+        local original = package.loaded[name]
+        local class = {}
+        package.loaded[name] = class
+        local fm = {tab_item_table={{text="Tools"}}}
+        local p = newPlugin({ui={menu=fm}, settings_tab_enabled=true})
+        p:installSettingsTab()
+        class.setUpdateItemTable(fm)
+        local other = newPlugin({ui={menu={}}, settings_tab_enabled=false})
+        other:installSettingsTab()
+        package.loaded[name] = original
+        assert.are.equal(2, #fm.tab_item_table)
+        p.current_session = {file_hash="file", file_path="file.epub"}
+        class.setUpdateItemTable(fm)
+        assert.are.equal(2, #fm.tab_item_table)
+        assert.are.equal("Sync Reading Progress", fm.tab_item_table[1][1].text)
+        p.settings_tab_enabled = false
+        class.setUpdateItemTable(fm)
+        assert.are.equal(1, #fm.tab_item_table)
+        assert.are.equal("Tools", fm.tab_item_table[1].text)
+    end)
+
+    it("opens the right actions before matching and after a session changes", function()
+        local plugin = newPlugin()
+        local menu = {}
+        plugin:addToMainMenu(menu)
+        local entry = menu.grimmlink
+        assert.are.equal("My Shelves", getMenuItemText(entry.sub_item_table[1]))
+        plugin.shelf_sync_enabled = true
+        assert.are.equal("Sync Shelves", getMenuItemText(entry.sub_item_table[1]))
+        plugin.current_session = { file_path = "/books/demo.epub", file_hash = "new-book" }
+        assert.are.equal("Sync Reading Progress", entry.sub_item_table_func()[1].text)
+        assert.are.equal("Sync Reading Progress", plugin:buildTabItems()[1].text)
+        plugin.current_session = nil
+        assert.are.equal("Sync Shelves", getMenuItemText(plugin:buildTabItems()[1]))
+    end)
+
     it("shows connection and settings items in the restructured menu", function()
         local plugin = newPlugin()
         local menu = {}
         plugin:addToMainMenu(menu)
 
         local top = menu.grimmlink.sub_item_table
-        assert.are.equal(7,#top)
-        assert.is_not_nil(findMenuItem(top, "Sync Pending Now"))
-        local settings=findMenuItem(top,"Settings").sub_item_table
-        assert.are.equal(6,#settings)
-        local status_menu = findMenuItem(findMenuItem(settings,"Troubleshooting").sub_item_table, "Status / About")
-        assert.is_not_nil(status_menu)
-        local connection_menu = findMenuItem(settings, "Connection")
-        assert.is_not_nil(connection_menu)
-        assert.is_not_nil(findMenuItem(connection_menu.sub_item_table,"Pair Device"))
-        assert.is_not_nil(findMenuItem(connection_menu.sub_item_table,"KOSync Login"))
-        local extra=findMenuItem(connection_menu.sub_item_table,"Advanced Settings").sub_item_table
-        local wizard_item = findMenuItem(extra, "First Run Setup Wizard")
-        assert.is_not_nil(wizard_item)
-        local setup_item = findMenuItem(extra, "Setup Connection")
-        assert.is_not_nil(setup_item)
-        local local_nickname_item = findMenuItem(connection_menu.sub_item_table, "Home URL Nickname")
-        assert.is_nil(local_nickname_item)
-        local remote_nickname_item = findMenuItem(connection_menu.sub_item_table, "Remote URL Nickname")
-        assert.is_nil(remote_nickname_item)
-        local test_item = findMenuItem(connection_menu.sub_item_table, "Test Connection")
-        assert.is_not_nil(test_item)
-        local test_diag_item = findMenuItem(connection_menu.sub_item_table, "Test Connection with Diagnostics")
-        assert.is_not_nil(test_diag_item)
-        local password_item = findMenuItem(extra, "KOSync password")
-        assert.is_not_nil(password_item)
+        assert.are.equal(4, #top)
+        assert.is_nil(findMenuItem(top, "Sync Pending Now"))
         local advanced_menu = findMenuItem(top, "Settings")
-        assert.is_not_nil(advanced_menu)
-        local setup_backup_menu = findMenuItem(advanced_menu.sub_item_table, "Backup & Updates")
-        assert.is_not_nil(setup_backup_menu)
-        assert.is_not_nil(findMenuItem(setup_backup_menu.sub_item_table, "Run First Setup Wizard"))
-        assert.is_not_nil(findMenuItem(setup_backup_menu.sub_item_table, "Export Settings Backup"))
-        assert.is_not_nil(findMenuItem(setup_backup_menu.sub_item_table, "Restore Settings Backup"))
-        local metadata_menu = findMenuItem(advanced_menu.sub_item_table, "Metadata")
-        assert.is_not_nil(metadata_menu)
-        local preview_item = findMenuItem(metadata_menu.sub_item_table, "Preview Metadata")
-        assert.is_not_nil(preview_item)
-        local device_menu = findMenuItem(extra, "Device Identity")
-        assert.is_not_nil(device_menu)
-        assert.is_not_nil(findMenuItemByContains(device_menu.sub_item_table, "Device Name:"))
-        assert.is_not_nil(findMenuItemByContains(device_menu.sub_item_table, "Device ID:"))
-        local network_menu = findMenuItem(advanced_menu.sub_item_table, "Progress & Tracking")
-        assert.is_not_nil(network_menu)
-        assert.is_not_nil(findMenuItemByContains(network_menu.sub_item_table, "Network Mode:"))
-        assert.is_not_nil(findMenuItem(network_menu.sub_item_table, "E-reader Friendly Mode"))
-
+        local settings = advanced_menu.sub_item_table
+        assert.are.equal(5, #settings)
+        local advanced = findMenuItem(settings, "Advanced").sub_item_table
+        assert.is_not_nil(findMenuItem(advanced, "Diagnostics"))
+        local connection = findMenuItem(settings, "Connection").sub_item_table
+        assert.is_not_nil(findMenuItem(connection, "Pair Device"))
+        assert.is_not_nil(findMenuItem(connection, "KOSync Login"))
+        local extra = findMenuItem(connection, "Advanced KOSync Settings").sub_item_table
+        assert.is_not_nil(findMenuItem(extra, "First Run Setup Wizard"))
+        assert.is_not_nil(findMenuItem(extra, "Setup Connection"))
+        assert.is_not_nil(findMenuItem(extra, "KOSync password"))
+        assert.is_nil(findMenuItem(connection, "Test Connection"))
+        local backup = findMenuItem(settings, "Backup & Updates").sub_item_table
+        assert.is_nil(findMenuItem(backup, "Run First Setup Wizard"))
+        assert.is_not_nil(findMenuItem(backup, "Export Settings Backup"))
+        assert.is_not_nil(findMenuItem(backup, "Restore Settings Backup"))
+        local device = findMenuItem(connection, "Device Identity").sub_item_table
+        assert.is_not_nil(findMenuItemByContains(device, "Device Name:"))
+        assert.is_not_nil(findMenuItemByContains(device, "Device ID:"))
+        local tracking = findMenuItem(settings, "Progress & Tracking").sub_item_table
+        assert.is_not_nil(findMenuItem(tracking, "Check Progress on Open"))
+        assert.is_not_nil(findMenuItem(tracking, "Send Progress on Close"))
+        local metadata = findMenuItem(tracking, "Metadata").sub_item_table
+        assert.is_nil(findMenuItem(metadata, "Preview Metadata"))
+        local network = findMenuItem(tracking, "Network").sub_item_table
+        assert.is_not_nil(findMenuItem(network, "E-reader Friendly Mode"))
         local shelf_menu = findMenuItem(advanced_menu.sub_item_table, "Shelf Sync")
         assert.is_not_nil(shelf_menu)
         local download_settings = findMenuItem(shelf_menu.sub_item_table, "Download Settings")
@@ -5414,16 +5838,16 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         local shelf_dir_item = findMenuItem(download_settings.sub_item_table, "Shelf Sync Download Directory")
         assert.is_not_nil(shelf_dir_item)
         assert.is_nil(shelf_dir_item.checked_func)
-        local current_mode_item = findMenuItemByContains(shelf_dir_item.sub_item_table, "Current:")
-        assert.is_not_nil(current_mode_item)
+        assert.is_nil(findMenuItemByContains(shelf_dir_item.sub_item_table, "Current:"))
+        assert.is_true(findMenuItem(shelf_dir_item.sub_item_table, "Default (Auto)").checked_func())
         assert.is_not_nil(findMenuItem(shelf_dir_item.sub_item_table, "Default (Auto)"))
-        assert.is_not_nil(findMenuItem(shelf_dir_item.sub_item_table, "Select folder"))
+        assert.is_not_nil(findMenuItem(shelf_dir_item.sub_item_table, "Edit folder path"))
 
         local separate_magic_item = findMenuItemByContains(download_settings.sub_item_table, "Separate magic shelf folder:")
         assert.is_not_nil(separate_magic_item)
         assert.is_not_nil(findMenuItem(separate_magic_item.sub_item_table, "Turn ON"))
         assert.is_not_nil(findMenuItem(separate_magic_item.sub_item_table, "Default (Auto)"))
-        assert.is_not_nil(findMenuItem(separate_magic_item.sub_item_table, "Select folder"))
+        assert.is_not_nil(findMenuItem(separate_magic_item.sub_item_table, "Edit folder path"))
     end)
 
     it("saves configured device identity with normalized display text", function()
@@ -5577,21 +6001,120 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         local menu = {}
         plugin:addToMainMenu(menu)
         local top = menu.grimmlink.sub_item_table
-        local sync_item = findMenuItem(top, "Sync Reading Progress")
-        local bookmark_item = findMenuItem(top, "Pull Web Bookmarks")
-        local status_item = findMenuItem(top, "Reading Status")
-        local notes=findMenuItem(top,"Notes & Bookmarks").sub_item_table
-        assert.is_nil(bookmark_item)
-        bookmark_item=findMenuItem(notes,"Pull Web Bookmarks")
-        local advanced_item = findMenuItem(notes, "Advanced Sync")
-        assert.are.equal(6,#top)
-        assert.is_not_nil(findMenuItem(top,"Progress History"))
-        assert.is_not_nil(sync_item)
-        assert.is_not_nil(bookmark_item)
-        assert.is_not_nil(status_item)
-        assert.is_not_nil(advanced_item)
+        assert.are.equal(4, #top)
+        assert.is_not_nil(findMenuItem(top, "Sync Reading Progress"))
+        assert.is_not_nil(findMenuItem(top, "Settings"))
+        assert.is_not_nil(findMenuItem(top, "Sync Center"))
+        local book = findMenuItem(top, "This Book").sub_item_table
+        assert.is_not_nil(findMenuItem(book, "Progress History"))
+        assert.is_not_nil(findMenuItem(book, "Reading Status"))
+        local notes = findMenuItem(book, "Notes & Bookmarks").sub_item_table
+        assert.is_not_nil(findMenuItem(notes, "Pull Web Bookmarks"))
+        assert.is_not_nil(findMenuItem(notes, "Repair Metadata"))
     end)
 
+    it("uses a single local Sync Center with contextual actions and a diagnostic connection test", function()
+        local called = {}
+        local p = newPlugin({
+            shelf_sync_enabled = true,
+            startPendingSync = function(_, options) called.queue = options or true end,
+            testConnection = function(_, diagnostics) called.diagnostics = diagnostics end,
+            previewShelf = function() called.preview = true end,
+            showMyShelves = function() called.shelves = true end,
+            retryFailedDownloads = function() called.retry = true end,
+            _showShelfSyncIssues = function() called.issues = true end,
+        })
+        local function buttons()
+            local found = {}
+            for _, row in ipairs(p:showSyncCenter().buttons) do
+                for _, button in ipairs(row) do
+                    assert.is_nil(found[button.text])
+                    found[button.text] = button.callback
+                end
+            end
+            return found
+        end
+        local standard = buttons()
+        assert.is_nil(standard["Retry Failed Downloads"])
+        assert.is_nil(standard["View Issues"])
+        assert.is_nil(standard["Sync Shelves"])
+        assert.is_nil(standard["Settings"])
+        assert.is_nil(standard["Continue Reading"])
+        assert.same({}, called)
+        standard["Sync Pending"]()
+        standard["Sync All"]()
+        assert.is_true(called.queue)
+        buttons()["Test Connection"]()
+        buttons()["Preview Changes"]()
+        buttons()["My Shelves (1)"]()
+        p.failedDownloadCount = function() return 1 end
+        p:rememberShelfResult({errors = {"bad file"}})
+        buttons()["Retry Failed Downloads"]()
+        buttons()["View Issues"]()
+        assert.same({queue=true, diagnostics=true, preview=true, shelves=true, retry=true, issues=true}, called)
+        p.shelf_sync_enabled = false
+        assert.is_nil(buttons()["Sync All"])
+        assert.is_nil(buttons()["Preview Changes"])
+        p.password = ""
+        assert.is_not_nil(buttons()["Connect to GrimmLink"])
+        assert.is_nil(buttons()["Sync Pending"])
+    end)
+
+    it("keeps a paired reader out of raw KOSync credentials and refreshes the tab on disconnect", function()
+        local p = newPlugin({ password = "" })
+        p.reader_grant = {url=p.server_url, account=p.username, token="glr_test"}
+        local function settings() return findMenuItem(p:buildTabItems(), "Settings").sub_item_table end
+        local connection = findMenuItem(settings(), "Connection").sub_item_table
+        assert.is_nil(findMenuItem(connection, "Advanced KOSync Settings"))
+        local change = findMenuItem(connection, "Change or Revoke Device").sub_item_table
+        assert.is_not_nil(findMenuItem(change, "Revoke Device"))
+        assert.is_not_nil(findMenuItem(findMenuItem(settings(), "Shelf Sync").sub_item_table, "Book Updates"))
+        p.reader_grant = false
+        assert.is_not_nil(findMenuItem(findMenuItem(settings(), "Connection").sub_item_table, "KOSync Login"))
+        assert.is_nil(findMenuItem(findMenuItem(settings(), "Shelf Sync").sub_item_table, "Book Updates"))
+    end)
+
+    it("distinguishes local work, the last upload receipt and live Adapter conflicts", function()
+        local p = newPlugin({password = ""})
+        p.reader_grant = {url=p.server_url, account=p.username, token="glr_test"}
+        p.api.reader_route = {key="current"}
+        p.api.route_result = {source="local", ms=230, status={
+            upstream={state="online"}, uploads={pending=0, conflict=3, failed=1},
+        }}
+        p:rememberQueueResult({adapter_queued=2})
+        local title = p:showSyncCenter().title
+        assert.matches("Pending: 0 positions", title)
+        assert.matches("2 sent to Adapter", title)
+        assert.matches("Adapter conflicts: 3", title)
+        assert.matches("Failed: 1", title)
+        assert.is_nil(title:match("2 synced"))
+        p.api.route_result = nil
+        assert.is_nil(p:showSyncCenter().title:match("Adapter conflicts"))
+    end)
+
+    it("does not display an unsaved switch state when persistence fails", function()
+        local p = newPlugin()
+        local settings = findMenuItem(p:buildTabItems(), "Settings").sub_item_table
+        local tracking = findMenuItem(settings, "Progress & Tracking").sub_item_table
+        local pull = findMenuItem(tracking, "Check Progress on Open")
+        pull.callback()
+        assert.is_false(pull.checked_func())
+        assert.is_false(p.db.settings.auto_pull_on_open)
+        p.db.savePluginSetting = function() return false end
+        pull.callback()
+        assert.is_false(pull.checked_func())
+        assert.are.equal("Could not save setting.", UIManager:getLastShown().text)
+    end)
+
+    it("reports busy shelf actions instead of silently ignoring taps during uploads", function()
+        local p = newPlugin({_pending_job={}})
+        local messages = {}
+        p.showMessage = function(_, text) messages[#messages+1] = text end
+        p:syncCollection(false, {})
+        p:syncCollection(true, {})
+        p:showMyShelves()
+        assert.same({"Sync already in progress", "Sync already in progress"}, messages)
+    end)
     it("saves an exact 1-10 rating into doc settings and queues metadata for the current book", function()
         local plugin = newPlugin()
         plugin.ui.doc_settings = newDocSettings({
@@ -5680,6 +6203,57 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         assert.are.equal("Mark as Read", dialog.buttons[2][1].text)
         assert.are.equal("Set Rating", dialog.buttons[3][1].text)
         assert.are.equal("Cancel", dialog.buttons[4][1].text)
+        dialog.buttons[4][1].callback()
+        assert.are.equal(dialog, UIManager.getLastClosed())
+    end)
+
+    it("dismisses status dialogs and routes a selected status to the book that opened them", function()
+        local plugin = newPlugin({current_session = {file_path="/books/demo.epub", book_id=123}})
+        plugin.refreshApiClient = function() return true end
+        plugin.api.getSupportedReadStatuses = function() return true, {"READ", "PAUSED"} end
+        local sent
+        plugin.api.updateBookReadStatus = function(_, id, status)
+            sent = {id, status}
+            return true
+        end
+        plugin:showManualReadStatusMenu()
+        local dialog = UIManager.getLastShown()
+        dialog.buttons[#dialog.buttons][1].callback()
+        assert.are.equal(dialog, UIManager.getLastClosed())
+        assert.is_nil(sent)
+        plugin:showManualReadStatusMenu()
+        dialog = UIManager.getLastShown()
+        dialog.buttons[2][1].callback()
+        assert.are.equal(dialog, UIManager.getLastClosed())
+        assert.same({123, "PAUSED"}, sent)
+    end)
+
+    it("sends only the open book through the existing progress workflow", function()
+        local sent
+        local p = newPlugin({current_session = {file_path="/books/demo.epub", file_hash="hash"}})
+        p.syncThisBookFromPath = function(_, path) sent = path end
+        local book = findMenuItem(p:buildTabItems(), "This Book")
+        findMenuItem(book.sub_item_table, "Send Current Progress").callback()
+        assert.are.equal("/books/demo.epub", sent)
+    end)
+
+    it("queues the live position once and preserves a paused conflict on manual send", function()
+        local p = newPlugin({current_session = {file_path="/books/demo.epub", file_hash="hash", book_id=3}})
+        local sent, reviews = 0, 0
+        p.pushProgressSnapshot = function() error("no synchronous double send") end
+        p.syncPendingNow = function(_, silent) assert.is_false(silent) sent=sent+1 end
+        p.manualPullProgress = function() reviews=reviews+1 end
+        p:syncThisBookFromPath(p.current_session.file_path)
+        assert.are.equal(1, sent)
+        local queued = p.db:getPendingProgress(100)
+        assert.are.equal(1, #queued)
+        assert.are.equal("hash", queued[1].file_hash)
+        assert.are.equal("/4", json.decode(queued[1].payload_json).location)
+        p.isProgressPaused = function() return true end
+        p.queueProgressSnapshot = function() error("do not replace a paused payload") end
+        p:syncThisBookFromPath(p.current_session.file_path)
+        assert.are.equal(1, sent)
+        assert.are.equal(1, reviews)
     end)
 
     it("shows Reading Completion from a close-book context even after the session is cleared", function()
@@ -5896,28 +6470,27 @@ it("runs a socket worker through the scheduler and reuses a queued session", fun
         end
 
         assert.is_true(plugin:registerFileManagerHoldActions())
-        assert.is_not_nil(rows.grimmlink_file_dialog_separator)
-        assert.is_not_nil(rows.grimmlink_file_dialog_primary)
-        assert.is_not_nil(rows.grimmlink_file_dialog_secondary)
-
-        local separator = rows.grimmlink_file_dialog_separator("/books/demo.epub", true, nil)
-        assert.are.same({}, separator)
-
-        local primary = rows.grimmlink_file_dialog_primary("/books/demo.epub", true, nil)
-        assert.are.equal(3, #primary)
-        primary[1].callback()
-        primary[2].callback()
-        primary[3].callback()
-
-        local secondary = rows.grimmlink_file_dialog_secondary("/books/demo.epub", true, nil)
-        assert.are.equal(1, #secondary)
-        secondary[1].callback()
-
-        assert.are.equal(4, #calls)
-        assert.are.equal("sync", calls[1].name)
-        assert.are.equal("toggle", calls[2].name)
-        assert.are.equal("match", calls[3].name)
-        assert.are.equal("debug", calls[4].name)
+        assert.is_nil(rows.grimmlink_file_dialog_separator)
+        assert.is_nil(rows.grimmlink_file_dialog_secondary)
+        assert.is_not_nil(rows.grimmlink_file_dialog_primary("/books/demo.epub", true))
+        for i, file in ipairs({ { file = "/books/demo.epub" },
+                { filepath = "/books/demo.epub" }, { selected_path = "/books/demo.epub" } }) do
+            local closed = 0
+            local row = rows.grimmlink_file_dialog_primary(file, true, nil, function() closed = closed + 1 end)
+            assert.are.equal(1, #row)
+            row[1].callback()
+            assert.are.equal(1, closed)
+            local dialog = UIManager:getLastShown()
+            assert.are.equal("Toggle Tracking", dialog.buttons[1][1].text)
+            assert.are.equal("demo.epub", dialog.title)
+            assert.are.equal(4, #dialog.buttons)
+            dialog.buttons[i][1].callback()
+        end
+        assert.is_nil(rows.grimmlink_file_dialog_primary({}, true))
+        assert.are.equal(3, #calls)
+        assert.are.equal("toggle", calls[1].name)
+        assert.are.equal("match", calls[2].name)
+        assert.are.equal("debug", calls[3].name)
         for _, call in ipairs(calls) do
             assert.are.equal("/books/demo.epub", call.file_path)
         end

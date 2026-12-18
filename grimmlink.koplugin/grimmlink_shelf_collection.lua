@@ -181,8 +181,12 @@ function M.install(G,d)
     end
 
     function G:showMyShelves()
-        if not self:requireReady({require_api=true}) or self:_isShelfSyncRunning() then return end
-        if self.server_url=="" or self.username=="" then return self:showConnectChoices() end
+        if self:_isShelfSyncRunning() or self._pending_job then
+            self:showMessage(_("Sync already in progress"), 2)
+            return
+        end
+        if not self:requireReady({require_api=true}) then return end
+        if not self:isConnectionConfigured() then return self:showConnectChoices() end
         local original=self:getShelfSelections()
         local owner=scope(self,original)
         local function valid() return owner==scope(self,self:getShelfSelections()) end
@@ -291,7 +295,11 @@ function M.install(G,d)
     end
 
     function G:syncCollection(silent,opts)
-        if self:_isShelfSyncRunning() or not self:requireReady({require_api=true,silent=silent}) then return end
+        if self:_isShelfSyncRunning() or self._pending_job then
+            if not silent then self:showMessage(_("Sync already in progress"), 2) end
+            return
+        end
+        if not self:requireReady({require_api=true,silent=silent}) then return end
         if self.server_url=="" or self.username=="" or not self.enabled then
             if not silent then self:showMessage(_("Open Settings → Connection to enable and set up GrimmLink."),4) end
             return

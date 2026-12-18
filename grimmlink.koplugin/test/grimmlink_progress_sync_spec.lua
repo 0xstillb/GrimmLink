@@ -41,6 +41,8 @@ describe("grimmlink_progress_sync", function()
                 return { file_path = "/books/a.epub", file_hash = "h1" }
             end,
             isTrackingEnabled = function() return true end,
+            isProgressPaused = function() return false end,
+            offline_queue_enabled = false,
             current_session = {
                 file_path = "/books/a.epub",
                 file_hash = "h1",
