@@ -1,5 +1,10 @@
 # Changelog
 
+# [v4.1.2]
+
+- Stop repeated reading position prompts when KOReader and the server describe the same EPUB location differently.
+- Resume sync automatically when the current, remote and paused EPUB positions match. Keep the review prompt if the positions differ or the queued upload changed during the check.
+
 # [v4.1.1]
 
 - Start the open-book position check sooner and show the comparison promptly after a response, while keeping the reader responsive and checking the active book before displaying it.

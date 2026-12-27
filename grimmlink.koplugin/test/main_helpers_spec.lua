@@ -231,10 +231,17 @@ local function newDb()
         return true
     end
 
-    function db:deletePendingProgress(id, expected_payload)
+    function db:getPausedProgress(hash)
+        for _, item in ipairs(self.pending_progress) do
+            if item.file_hash == hash and item.paused then return item end
+        end
+    end
+
+    function db:deletePendingProgress(id, expected_payload, paused_hash)
         for index, item in ipairs(self.pending_progress) do
             if item.id == id then
-                if expected_payload and (item.paused or item.payload_json ~= expected_payload) then
+                if paused_hash and (not item.paused or item.file_hash ~= paused_hash) then return false end
+                if expected_payload and ((not paused_hash and item.paused) or item.payload_json ~= expected_payload) then
                     return false, "superseded"
                 end
                 table.remove(self.pending_progress, index)
@@ -1104,6 +1111,67 @@ describe("GrimmLink helper methods", function()
         plugin:maybePullRemoteProgress("hash-same", "/books/demo.epub", 99, nil)
         assert.are.equal("getProgress", plugin.api.calls[1].name)
         assert.is_nil(UIManager.getLastShown())
+    end)
+
+    local indexed = "/body[1]/DocFragment[7]/body[1]/p[50]/text()[1].0"
+    local compact = "/body/DocFragment[7]/body/p[50]/text().0"
+    local function epubPull()
+        local plugin = newPlugin()
+        local s = { file_hash = "epub", file_path = "/books/demo.epub" }
+        plugin.current_session = s
+        plugin.ui.document.getXPointer = function() return indexed end
+        plugin.ui.document.compareXPointers = function(_, a, b)
+            if a == indexed and b == compact then return 0 end
+            return 1
+        end
+        local here = plugin:getCurrentProgressSnapshot(s.file_hash, s.file_path)
+        local remote = { fileFormat="EPUB", location=compact, currentPage=4, timestamp=500 }
+        local function pull(manual)
+            plugin:finishProgressPull({ session=s, file_hash=s.file_hash, file_path=s.file_path },
+                nil, remote, 200, manual, true)
+        end
+        return plugin, here, pull, remote
+    end
+
+    it("compares indexed and compact EPUB pointers in the open document", function()
+        local plugin, _, pull = epubPull()
+        pull(false)
+        assert.is_nil(plugin._progress_conflict_dialog)
+        assert.is_false(plugin:isProgressPaused("epub"))
+        pull(true)
+        assert.is_nil(plugin._progress_conflict_dialog)
+    end)
+
+    it("resumes only the matching paused EPUB and stays quiet on the next pull", function()
+        local plugin, here, pull = epubPull()
+        plugin:pauseProgress("epub", plugin:prepareNativeProgressPayload(here))
+        plugin:pauseProgress("other", {bookHash="other"})
+        plugin.api.updateProgress = function() error("no upload needed") end
+        plugin.applyRemoteProgress = function() error("no jump needed") end
+        pull(false)
+        assert.is_false(plugin:isProgressPaused("epub"))
+        assert.is_true(plugin:isProgressPaused("other"))
+        assert.is_nil(plugin._progress_conflict_dialog)
+        pull(false)
+        assert.is_nil(plugin._progress_conflict_dialog)
+    end)
+
+    it("keeps review for different, unverified or superseded EPUB positions", function()
+        for _, reason in ipairs({"different", "unknown", "error", "missing", "offset", "hash", "bad", "race"}) do
+            local plugin, here, pull = epubPull()
+            local doc = plugin.ui.document
+            if reason == "different" then doc.compareXPointers = function() return -1 end end
+            if reason == "unknown" then doc.compareXPointers = function() return nil end end
+            if reason == "error" then doc.compareXPointers = function() error("invalid") end end
+            if reason == "missing" then doc.compareXPointers = nil end
+            if reason == "offset" then here.location = indexed:gsub("%.0$", ".1") end
+            if reason == "hash" then here.bookHash = "other" end
+            if reason == "race" then plugin.db.deletePendingProgress = function() return false, "superseded" end end
+            plugin:pauseProgress("epub", reason == "bad" and {} or here)
+            pull(false)
+            assert.is_true(plugin:isProgressPaused("epub"), reason)
+            assert.is_not_nil(plugin._progress_conflict_dialog, reason)
+        end
     end)
 
     it("shares a pending open pull with the manual action and offers an older remote position", function()
