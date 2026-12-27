@@ -284,6 +284,16 @@ function Grimmlink:hasMeaningfulProgress(snapshot)
     )) and true or false
 end
 
+-- KOReader and the Adapter can spell the same first node as p[1] or p.
+-- Only the open document can resolve different paths and character offsets.
+local function sameXPointer(plugin, a, b)
+    if type(a) ~= "string" or type(b) ~= "string"
+        or a:sub(1, 1) ~= "/" or b:sub(1, 1) ~= "/" then return false end
+    if a == b then return true end
+    local document = plugin.ui and plugin.ui.document
+    return safeMethodCall(document, "compareXPointers", a, b) == 0
+end
+
 function Grimmlink:progressDifferenceExceeded(left, right)
     if not left or not right then
         return false
@@ -308,6 +318,7 @@ function Grimmlink:progressDifferenceExceeded(left, right)
     end
 
     if isNonEmpty(left.location) and isNonEmpty(right.location) and tostring(left.location) ~= tostring(right.location) then
+        if both_reflowable and sameXPointer(self, left.location, right.location) then return false end
         return true
     end
 
@@ -1201,6 +1212,20 @@ function Grimmlink:shouldPushProgress(current_snapshot, state, reason)
 end
 
 
+local function reconcilePausedEpub(plugin, hash, current, remote)
+    if current.fileFormat ~= "EPUB" or remote.fileFormat ~= "EPUB"
+        or not sameXPointer(plugin, current.location, remote.location) then return false end
+    local item = plugin.db:getPausedProgress(hash)
+    if not item then return false end
+    local ok, payload = pcall(json.decode, item.payload_json)
+    if not ok or type(payload) ~= "table" or payload.bookHash ~= hash or payload.fileFormat ~= "EPUB"
+        or not sameXPointer(plugin, current.location, payload.location) then return false end
+    -- A newer queued snapshot must survive a late response.
+    if not plugin.db:deletePendingProgress(item.id, item.payload_json, hash) then return false end
+    reviewed(plugin, hash)
+    return true
+end
+
 function Grimmlink:finishProgressPull(context, state, response, code, manual, already_normalized)
     local session = context.session
     if not session or self.current_session ~= session then
@@ -1255,9 +1280,13 @@ function Grimmlink:finishProgressPull(context, state, response, code, manual, al
     self:rememberRemoteSnapshot(context.file_hash, remote_snapshot, manual and "manual-pull" or "open-remote")
 
     local decision = self:compareOpenProgress(comparison_local, remote_snapshot, state)
-    if self:isProgressPaused(context.file_hash) or decision == "remote_newer" or decision == "conflict"
+    local paused = self:isProgressPaused(context.file_hash)
+    if paused and decision == "same" and reconcilePausedEpub(self, context.file_hash, local_snapshot, remote_snapshot) then
+        paused = false
+    end
+    if paused or decision == "remote_newer" or decision == "conflict"
         or (manual and decision == "local_newer") then
-        if not self:isProgressPaused(context.file_hash) then
+        if not paused then
             self:pauseProgress(context.file_hash, self:prepareNativeProgressPayload(local_snapshot))
         end
         local function show_conflict_dialog()

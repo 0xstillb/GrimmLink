@@ -141,7 +141,9 @@ If you turn a page or edit a note while waiting for an acknowledgement, the newe
 
 Verified downloads remain sequential. With debug logging enabled, look for `GrimmLink verified download` to compare lookup, route selection, transfer including incoming file writes, verification and copy, and final rename times in milliseconds. Transfer times depend on Wi-Fi and storage. The checksum is still required before publication.
 
-Since 3.1, a conflicting upload is paused in SQLite. Other books continue syncing. Open the book and choose **Sync Reading Progress** to review it. **Keep Local** asks for confirmation before sending. **Use Remote** clears the pause after a successful jump. **Decide Later** keeps the pause across closing, reconnecting and restarting. If the remote position was removed, a manual pull lets you discard the paused upload and resume future syncs. Clearing ordinary pending uploads preserves paused items.
+A conflicting upload is paused in SQLite. Other books continue syncing. For EPUBs, GrimmLink asks KOReader to compare differently written XPointers in the open document. When a pull confirms that the current, remote and paused positions all match, sync resumes without a jump or another upload. A matching page number alone is insufficient.
+
+Open the book and choose **Sync Reading Progress** to review unresolved differences. **Keep Local** asks for confirmation before sending. **Use Remote** clears the pause after a successful jump. **Decide Later** keeps the pause across closing, reconnecting and restarting. If the remote position was removed, a manual pull lets you discard the paused upload and resume future syncs. Clearing ordinary pending uploads preserves paused items.
 
 Adapter 0.2 rechecks both positions using a revision before accepting a reviewed write. On older V2 servers the plugin re-reads the remote position first. This fallback cannot prevent a simultaneous write after the check.
 

@@ -289,6 +289,15 @@ describe("GrimmLink database helpers", function()
         assert.is_truthy(pause:find("SET paused = 1 WHERE id = ? AND file_hash = ?", 1, true))
         assert.is_nil(pause:find("payload_json", 1, true))
         assert.are.same({1,"hash-1"}, bound_values[pause])
+        local held = db:getPausedProgress("hash-1")
+        local lookup = prepared_sql[#prepared_sql]
+        assert.is_truthy(lookup:find("file_hash = ? AND kind = 'native' AND paused = 1", 1, true))
+        assert.are.same({"hash-1"}, bound_values[lookup])
+        assert.is_true(db:deletePendingProgress(held.id, held.payload_json, held.file_hash))
+        local resume = prepared_sql[#prepared_sql - 1]
+        assert.is_truthy(resume:find("id = ? AND payload_json = ? AND paused = 1 AND file_hash = ? AND kind = 'native'", 1, true))
+        assert.are.same({1,held.payload_json,"hash-1"}, bound_values[resume])
+        assert.are.equal("SELECT changes()", prepared_sql[#prepared_sql])
 
         local joined = table.concat(prepared_sql, "\n")
         assert.is_true(joined:find("VALUES (?, 'native', ?, 0, ?, NULL, ?)", 1, true) ~= nil)

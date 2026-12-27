@@ -1100,6 +1100,16 @@ function Database:getPendingProgress(limit)
     return allRows(stmt, mapPendingProgressRow)
 end
 
+function Database:getPausedProgress(file_hash)
+    local stmt = self.conn and self.conn:prepare(
+        "SELECT id, file_hash, payload_json, retry_count, created_at, last_retry_at " ..
+        "FROM pending_progress WHERE file_hash = ? AND kind = 'native' AND paused = 1"
+    )
+    if not stmt then return nil end
+    stmt:bind(file_hash)
+    return firstRow(stmt, mapPendingProgressRow)
+end
+
 function Database:isProgressPaused(file_hash)
     local stmt = self.conn and self.conn:prepare("SELECT paused FROM pending_progress WHERE file_hash = ? AND kind = 'native'")
     if not stmt then return false end
@@ -1132,14 +1142,25 @@ function Database:pausePendingProgress(id, file_hash)
     return ok
 end
 
-function Database:deletePendingProgress(id, expected_payload)
+function Database:deletePendingProgress(id, expected_payload, paused_hash)
     local sql = "DELETE FROM pending_progress WHERE id = ?"
-    if expected_payload then sql = sql .. " AND payload_json = ? AND paused = 0" end
+    if paused_hash then
+        if not expected_payload then return false end
+        sql = sql .. " AND payload_json = ? AND paused = 1 AND file_hash = ? AND kind = 'native'"
+    elseif expected_payload then
+        sql = sql .. " AND payload_json = ? AND paused = 0"
+    end
     local stmt = self.conn and self.conn:prepare(sql)
     if not stmt then
         return false
     end
-    if expected_payload then stmt:bind(id, expected_payload) else stmt:bind(id) end
+    if paused_hash then
+        stmt:bind(id, expected_payload, paused_hash)
+    elseif expected_payload then
+        stmt:bind(id, expected_payload)
+    else
+        stmt:bind(id)
+    end
     local ok = stmt:step() == SQ3.DONE
     stmt:close()
     if ok and expected_payload then
